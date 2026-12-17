@@ -26,7 +26,7 @@
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>"
 ```
 
-- Accepted inputs are `x.com` and `twitter.com` status URLs (including `/i/web/status/<id>`) (including `www.`, `mobile.`, `m.` and `/statuses/`), `fxtwitter.com` and `vxtwitter.com` mirror URLs, `publish.twitter.com` oembed URLs that wrap a status URL, and a bare numeric post ID.
+- Accepted inputs are `x.com` and `twitter.com` status URLs (including `/i/web/status/<id>`, `www.`, `mobile.`, `m.` and `/statuses/`), `fxtwitter.com` and `vxtwitter.com` mirror URLs, `publish.twitter.com` oembed URLs that wrap a status URL, and a bare numeric post ID.
 
 - Transport is NAT-friendly, like the original. Requests are serialized and carried on one persistent keep-alive connection per host (one for the syndication host, one for x.com), through an explicit CONNECT tunnel when a proxy is configured. Measured 2026-11-10 by counting socket connect calls for a 5-post thread fetch: 24 connections with the previous per-request urllib transport, 3 with keep-alive (the designed pair plus one re-establishment). Thread and article outputs were byte-identical before and after the change.
 
@@ -88,7 +88,7 @@ ThreadClipperX has no direct-network mode and no dormant direct-network branches
 
 - The down walk stops after 12 hops and the up walk after 500 posts, matching the original.
 
-- Note completion covers the thread body only. Notes quoted by the thread, and notes in replies, stay truncated, matching the original.
+- Note completion covers the thread body and the start post in ancestors. Notes quoted by the thread, and notes in replies, stay truncated, matching the original.
 
 - Media clipping is opt-in (`--media`), temporary, and must end with verified `--cleanup`. Videos/GIFs become contact sheets; MP4s and frames are deleted by the helper. Captions are not present in the current syndication payload, so speech is reported untranscribed unless burned-in subtitles can be read.
 

@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.01.1"
+VERSION = "1.01.2"
 
 
 class Syndication:
@@ -455,8 +455,9 @@ def json_str(raw: str):
 
 
 def decode_json_strings(html: str) -> list:
+    neutral = html.replace('"text":"', '""')
     return list(dict.fromkeys(_decode_json_strings(html) + _decode_json_strings(
-        html.replace('\\"', '"').replace("\\\\", "\\"))))
+        neutral.replace('\\"', '"').replace("\\\\", "\\"))))
 
 
 def _decode_json_strings(unescaped: str) -> list:
@@ -504,7 +505,8 @@ def note_full_text(html: str, truncated: str, is_reply: bool = False):
 
 def links_from_html(html: str) -> list:
     out, seen = [], set()
-    for item in _links_from_html(html) + _links_from_html(html.replace('\\"', '"').replace("\\\\", "\\")):
+    neutral = html.replace('"expanded_url":"', '""').replace('"url":"', '""')
+    for item in _links_from_html(html) + _links_from_html(neutral.replace('\\"', '"').replace("\\\\", "\\")):
         if item["tco"] not in seen:
             seen.add(item["tco"]); out.append(item)
     return out
@@ -607,7 +609,7 @@ def _article_full_text(html: str, title, preview, raw_html=None):
         blocks = _extract_json_array(un, start)
         if blocks:
             texts0 = [b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") != "atomic" and (b.get("text") or "").strip()]
-            if not preview or norm("\n\n".join(texts0)).startswith(norm(preview)[:40]):
+            if texts0 and (not preview or norm("\n\n".join(texts0)).startswith(norm(preview)[:40])):
                 break
         pos = idx + 1
     if not blocks:
@@ -783,7 +785,7 @@ def build(start_id: str) -> Thread:
             continue
         page_html = load_page(p["id"], p["author"])
         full = note_full_text(page_html, p["text"], is_reply=bool(p.get("parent")))
-        if full and len(full) > len(p["text"]):
+        if full:
             p["full_text"] = full
             seen = {l["tco"] for l in p["links"]}
             for link in links_from_html(page_html):
@@ -819,6 +821,9 @@ def build(start_id: str) -> Thread:
                 entry["q"]["text"] = j.get("text") or entry["q"]["text"]
                 entry["q"]["links"] = links_of(j)
                 entry["q"]["media"] = media_of(j)
+                entry["q"]["is_article"] = bool(j.get("article"))
+                entry["q"]["article_title"] = (j.get("article") or {}).get("title")
+                entry["q"]["article_preview"] = (j.get("article") or {}).get("preview_text")
                 if isinstance(j.get("favorite_count"), int):
                     entry["q"]["favorite_count"] = j["favorite_count"]
             qt = j.get("quoted_tweet") or {}
@@ -833,6 +838,9 @@ def build(start_id: str) -> Thread:
                             if isinstance(qt.get("favorite_count"), int)
                             else None,
                             "text": qt.get("text") or "",
+                            "is_article": bool(qt.get("article")),
+                            "article_title": (qt.get("article") or {}).get("title"),
+                            "article_preview": (qt.get("article") or {}).get("preview_text"),
                             "links": links_of(qt),
                             "media": media_of(qt),
                         },
@@ -868,6 +876,7 @@ def _media_session() -> str:
 
 def cleanup_session(path: str) -> bool:
     """Delete one ThreadClipperX temp session and verify it is gone."""
+    path = path.rstrip(os.sep)
     if os.path.islink(path):
         raise ValueError("not a ThreadClipperX temporary session")
     real = os.path.realpath(path)
@@ -1271,6 +1280,10 @@ def to_json(t: Thread) -> dict:
 
 
 def main(argv=None) -> int:
+    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR
+    MEDIA_ENABLED = False
+    MEDIA_ACCURACY = 1
+    MEDIA_SESSION_DIR = None
     old_handlers = {}
     def _terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -1285,11 +1298,11 @@ def main(argv=None) -> int:
         completed = True
         return result
     finally:
-        if not completed and MEDIA_SESSION_DIR:
-            shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
         for sig, handler in old_handlers.items():
             try: signal.signal(sig, handler)
             except (ValueError, OSError): pass
+        if not completed and MEDIA_SESSION_DIR:
+            shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
 
 
 def _main_impl(argv=None) -> int:

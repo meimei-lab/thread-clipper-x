@@ -36,3 +36,7 @@ Direct-network would require flipping the global Direct network protocols > "oth
 ## ThreadClipperX v1.01.1 (2026-12-17)
 
 - Carbon re-audit fixes: merged raw/unescaped long-form extraction (no short-circuit), quoted Article title/preview, signal-safe session cleanup, start-page marker check, GIF probe encoding/deadline and first-frame fallback, sheet layout/numbering, photo oversize fallback, JSON media_notes, wrapper import exports, and doc sync.
+
+## ThreadClipperX v1.01.2 (2026-12-18)
+
+- Carbon third-round fixes: single-encoded JSON neutralisation before unescape merge, wrapper module identity, quoted-quote Article fields, note guard removal, main state reset ordering, atomic-only content_state skip, cleanup trailing-slash symlink check, and doc wording.
