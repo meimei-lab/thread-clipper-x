@@ -26,7 +26,7 @@
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>"
 ```
 
-- Accepted inputs are `x.com` and `twitter.com` status URLs (including `www.`, `mobile.`, `m.` and `/statuses/`), `fxtwitter.com` and `vxtwitter.com` mirror URLs, `publish.twitter.com` oembed URLs that wrap a status URL, and a bare numeric post ID.
+- Accepted inputs are `x.com` and `twitter.com` status URLs (including `/i/web/status/<id>`) (including `www.`, `mobile.`, `m.` and `/statuses/`), `fxtwitter.com` and `vxtwitter.com` mirror URLs, `publish.twitter.com` oembed URLs that wrap a status URL, and a bare numeric post ID.
 
 - Transport is NAT-friendly, like the original. Requests are serialized and carried on one persistent keep-alive connection per host (one for the syndication host, one for x.com), through an explicit CONNECT tunnel when a proxy is configured. Measured 2026-11-10 by counting socket connect calls for a 5-post thread fetch: 24 connections with the previous per-request urllib transport, 3 with keep-alive (the designed pair plus one re-establishment). Thread and article outputs were byte-identical before and after the change.
 

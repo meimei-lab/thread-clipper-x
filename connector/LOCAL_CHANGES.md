@@ -32,3 +32,7 @@ Direct-network would require flipping the global Direct network protocols > "oth
 ## ThreadClipperX v1.01.0 (2026-12-17)
 
 - Carbon audit sets 2+3: removed the 15-second down-walk sleep (one page fetch, one refresh only when the post rest_id marker is absent, failures cached), min-known candidate floor, GIF duration measurement via ffmpeg, accuracy-linked frame interval/photo variant, 12-frame contact-sheet splitting with long-edge-minimising columns, i/web/status URLs, 15-20 digit IDs, raw-HTML-first long-form extraction, and note matching guards.
+
+## ThreadClipperX v1.01.1 (2026-12-17)
+
+- Carbon re-audit fixes: merged raw/unescaped long-form extraction (no short-circuit), quoted Article title/preview, signal-safe session cleanup, start-page marker check, GIF probe encoding/deadline and first-frame fallback, sheet layout/numbering, photo oversize fallback, JSON media_notes, wrapper import exports, and doc sync.

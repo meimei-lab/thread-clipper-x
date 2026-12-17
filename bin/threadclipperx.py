@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.01.0"
+VERSION = "1.01.1"
 
 
 class Syndication:
@@ -391,6 +391,9 @@ def to_tweet(j) -> dict:
                 if isinstance(quoted.get("favorite_count"), int)
                 else None,
                 "text": quoted.get("text") or "",
+                "is_article": bool(quoted.get("article")),
+                "article_title": (quoted.get("article") or {}).get("title"),
+                "article_preview": (quoted.get("article") or {}).get("preview_text"),
                 "links": links_of(quoted),
                 "media": media_of(quoted),
             }
@@ -452,8 +455,8 @@ def json_str(raw: str):
 
 
 def decode_json_strings(html: str) -> list:
-    out = _decode_json_strings(html)
-    return out or _decode_json_strings(html.replace('\\"', '"').replace("\\\\", "\\"))
+    return list(dict.fromkeys(_decode_json_strings(html) + _decode_json_strings(
+        html.replace('\\"', '"').replace("\\\\", "\\"))))
 
 
 def _decode_json_strings(unescaped: str) -> list:
@@ -475,27 +478,36 @@ def note_key(text: str) -> str:
 def note_full_text(html: str, truncated: str, is_reply: bool = False):
     base = re.sub(r"\s*https?://t\.co/\w+\s*$", "", truncated, flags=re.I)
     base = re.sub(r"…\s*$", "", base).strip()
-    texts = [t for t in decode_json_strings(html) if len(norm(t)) > len(norm(base))]
+    stripped_base = re.sub(r"^(@\w+\s+)+", "", base) if is_reply else base
+    min_len = min(len(norm(base)), len(norm(stripped_base)))
+    texts = [t for t in decode_json_strings(html) if len(norm(t)) > min_len]
     if not texts:
         return None
     key = note_key(truncated)
     if len(key) < 40:
         return None
     starts = [t for t in texts if norm(t).startswith(key)]
+    if not starts:
+        starts = [t for t in texts if norm(htmlmod.unescape(t)).startswith(norm(htmlmod.unescape(key)))]
     if not starts and is_reply:
         stripped = re.sub(r"^(@\w+\s+)+", "", truncated)
         if stripped != truncated:
             key2 = note_key(stripped)
             if len(key2) >= 40:
                 starts = [t for t in texts if norm(t).startswith(key2)]
+                if not starts:
+                    starts = [t for t in texts if norm(htmlmod.unescape(t)).startswith(norm(htmlmod.unescape(key2)))]
     if not starts:
         return None
     return max(starts, key=len)
 
 
 def links_from_html(html: str) -> list:
-    out = _links_from_html(html)
-    return out or _links_from_html(html.replace('\\"', '"').replace("\\\\", "\\"))
+    out, seen = [], set()
+    for item in _links_from_html(html) + _links_from_html(html.replace('\\"', '"').replace("\\\\", "\\")):
+        if item["tco"] not in seen:
+            seen.add(item["tco"]); out.append(item)
+    return out
 
 
 def _links_from_html(un: str) -> list:
@@ -574,22 +586,30 @@ def _article_code_blocks(page_html: str) -> list:
 
 
 def article_full_text(html: str, title, preview):
-    return _article_full_text(html, title, preview) or _article_full_text(
-        html.replace('\\"', '"').replace("\\\\", "\\"), title, preview)
+    return _article_full_text(html, title, preview, html) or _article_full_text(
+        html.replace('\\"', '"').replace("\\\\", "\\"), title, preview, html)
 
 
-def _article_full_text(html: str, title, preview):
+def _article_full_text(html: str, title, preview, raw_html=None):
     un = html
-    idx = un.find('"content_state"')
-    if idx < 0:
-        return None
-    bidx = un.find('"blocks":', idx)
-    if bidx < 0:
-        return None
-    start = un.find("[", bidx)
-    if start < 0:
-        return None
-    blocks = _extract_json_array(un, start)
+    blocks = None
+    pos = 0
+    while True:
+        idx = un.find('"content_state"', pos)
+        if idx < 0:
+            return None
+        bidx = un.find('"blocks":', idx)
+        if bidx < 0:
+            return None
+        start = un.find("[", bidx)
+        if start < 0:
+            return None
+        blocks = _extract_json_array(un, start)
+        if blocks:
+            texts0 = [b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") != "atomic" and (b.get("text") or "").strip()]
+            if not preview or norm("\n\n".join(texts0)).startswith(norm(preview)[:40]):
+                break
+        pos = idx + 1
     if not blocks:
         return None
     parts = []  # ("text", str) or ("atomic", None) placeholders, in order
@@ -614,7 +634,7 @@ def _article_full_text(html: str, title, preview):
     # Splice code blocks in. With exactly one, it belongs at the last
     # atomic block (the usual "paste this prompt" position). With several,
     # append them at the end in order rather than guess positions.
-    codes = article_code_blocks(html)
+    codes = article_code_blocks(raw_html or html)
     atomic_at = [i for i, (kind, _) in enumerate(parts) if kind == "atomic"]
     if len(codes) == 1 and atomic_at:
         parts[atomic_at[-1]] = ("text", f"```\n{codes[0]}\n```")
@@ -723,7 +743,7 @@ def build(start_id: str) -> Thread:
     start_html = ""
     if start_post:
         start_html = load_page(start_id, start_post["author"])
-    t.start_page_ok = bool(start_html)
+    t.start_page_ok = bool(re.search(r'\\?"rest_id\\?":\\?"' + re.escape(start_id) + r'\\?"', start_html))
 
     # Feature 1, down: extend the author's self-chain to its end.
     for hop in range(MAX_HOPS):
@@ -901,7 +921,7 @@ def _media_line(f: dict) -> str:
     times = ",".join(f"{t:.1f}s" for t in f.get("frame_times") or [])
     return (
         f"[media] {f.get('type','video')} {f.get('duration_seconds')}s "
-        f"{f.get('width')}x{f.get('height')} -> contact sheet {f['path']} "
+        f"{f.get('width')}x{f.get('height')} -> contact sheet" + (f" ({f['sheet_index']}/{f['sheet_count']})" if f.get("sheet_count",1)>1 else "") + f" {f['path']} "
         f"(frames: {times}; audio: {f.get('audio_status')}; "
         "MP4 already discarded; discard sheet after textification)"
     )
@@ -936,7 +956,7 @@ def _contact_sheet(frame_paths, times, out_path, tile_width):
     cell_h = max(im.height for im in images) + label_h
     cols = min(range(1, len(images) + 1), key=lambda c: (
         max(c * tile_width, math.ceil(len(images) / c) * cell_h),
-        c * math.ceil(len(images) / c) - len(images))) if len(images) > 4 else max(1, len(images))
+        c * math.ceil(len(images) / c) - len(images)))
     rows = math.ceil(len(images) / cols)
     sheet = Image.new("RGB", (cols * tile_width, rows * cell_h), "white")
     draw = ImageDraw.Draw(sheet)
@@ -971,9 +991,10 @@ def _clip_video(post_id: str, index: int, m: dict):
     try:
         with open(mp4, "wb") as fh:
             fh.write(body)
+        deadline = time.monotonic() + 45
         if duration <= 0:
-            probe = subprocess.run(["ffmpeg", "-nostdin", "-i", mp4], timeout=15,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            probe = subprocess.run(["ffmpeg", "-nostdin", "-i", mp4], timeout=max(1, deadline-time.monotonic()),
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
             dm = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or "")
             if not dm:
                 raise ValueError("GIF duration could not be measured")
@@ -986,7 +1007,6 @@ def _clip_video(post_id: str, index: int, m: dict):
         count = max(1, min(max_frames, math.ceil(duration / step)))
         times = [duration * (i + 0.5) / count for i in range(count)]
         frame_paths = []
-        deadline = time.monotonic() + 45
         for i, t in enumerate(times):
             fp = os.path.join(frames_dir, f"{i:02d}.jpg")
             cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}",
@@ -1002,6 +1022,11 @@ def _clip_video(post_id: str, index: int, m: dict):
             else:
                 times[i] = None
         times = [t for t in times if t is not None]
+        if not frame_paths:
+            fp = os.path.join(frames_dir, "00.jpg")
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-ss","0","-i",mp4,"-frames:v","1","-vf",f"scale={tile_width}:-2","-q:v","3",fp],check=True,timeout=max(1,deadline-time.monotonic()),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            if os.path.isfile(fp) and os.path.getsize(fp)>0:
+                frame_paths=[fp];times=[0.0]
         if not frame_paths:
             raise ValueError("no frames could be extracted")
         sheets = []
@@ -1063,9 +1088,13 @@ def fetch_media(posts) -> list:
                         variant_name = "small"
                     elif long_edge and long_edge <= 1200 and variant_name == "large":
                         variant_name = "medium"
-                    status, _h, body = MEDIA_CLIENT.get(
-                        u.path + f"?name={variant_name}",
-                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"}, max_bytes=MEDIA_MAX_BYTES)
+                    try:
+                        status, _h, body = MEDIA_CLIENT.get(
+                            u.path + f"?name={variant_name}",
+                            headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"}, max_bytes=MEDIA_MAX_BYTES)
+                    except ResponseTooLarge:
+                        if variant_name == "small": raise
+                        status, body = 0, b""
                     if status != 200 and variant_name != "small":
                         status, _h, body = MEDIA_CLIENT.get(
                             u.path + "?name=small",
@@ -1135,7 +1164,7 @@ def render(t: Thread) -> str:
         lines += ["", f"[x-thread] quoted by the thread ({len(t.quoted)}):"]
         for q in t.quoted:
             lines.append(f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}{_fav_suffix(q)}")
-            lines.append(f"  {expand_links(q['text'], q['links']).replace(chr(10), ' ')}")
+            lines.append(f"  {post_text(q).replace(chr(10), ' ')}")
             for f in q.get("media_files") or []:
                 lines.append(f"  {_media_line(f)}")
     if t.ancestors:
@@ -1202,7 +1231,7 @@ def to_json(t: Thread) -> dict:
         d = {
             "id": q["id"],
             "author": q["author"],
-            "text": expand_links(q["text"], q["links"]),
+            "text": post_text(q),
             "quote_of": q["quote_of"],
             "url": f"https://x.com/{q['author']}/status/{q['id']}",
         }
@@ -1230,7 +1259,8 @@ def to_json(t: Thread) -> dict:
             "start_included": any(
                 p["id"] == t.start_id for p in t.posts + t.ancestors + t.replies
             ),
-            "notes_completed": sum(1 for p in t.posts if p.get("full_text")),
+            "notes_completed": sum(1 for p in t.posts + t.ancestors if p.get("full_text")),
+            "media_notes": t.media_notes,
             "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
             "start_page_ok": t.start_page_ok,
             "uncompleted_longform": t.uncompleted_longform,
@@ -1241,6 +1271,28 @@ def to_json(t: Thread) -> dict:
 
 
 def main(argv=None) -> int:
+    old_handlers = {}
+    def _terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.signal(sig, _terminate)
+    except (ValueError, OSError):
+        old_handlers = {}
+    completed = False
+    try:
+        result = _main_impl(argv)
+        completed = True
+        return result
+    finally:
+        if not completed and MEDIA_SESSION_DIR:
+            shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
+        for sig, handler in old_handlers.items():
+            try: signal.signal(sig, handler)
+            except (ValueError, OSError): pass
+
+
+def _main_impl(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Fetch an X post/thread without a browser.")
     ap.add_argument("target", nargs="?", help="status URL (x/twitter/fxtwitter/vxtwitter/oembed) or bare post ID")
     ap.add_argument("--json", action="store_true", help="emit structured JSON instead of the text digest")
@@ -1267,15 +1319,6 @@ def main(argv=None) -> int:
     MEDIA_ACCURACY = 1
     MEDIA_SESSION_DIR = None
     gc_old_sessions()
-    def _terminate(signum, _frame):
-        if MEDIA_SESSION_DIR:
-            shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
-        raise SystemExit(128 + signum)
-    try:
-        signal.signal(signal.SIGTERM, _terminate)
-        signal.signal(signal.SIGINT, _terminate)
-    except (ValueError, OSError):
-        pass
     if args.cleanup:
         try:
             ok = cleanup_session(args.cleanup)
@@ -1318,7 +1361,7 @@ def main(argv=None) -> int:
                 pd["favorite_count"] = p["favorite_count"]
             if p.get("media_files"):
                 pd["media"] = p["media_files"]
-            print(json.dumps({"posts": [pd], "diagnostics": {"media_session": MEDIA_SESSION_DIR, "media_cleanup_required": bool(MEDIA_SESSION_DIR)}}, ensure_ascii=False, indent=2))
+            print(json.dumps({"posts": [pd], "diagnostics": {"media_session": MEDIA_SESSION_DIR, "media_cleanup_required": bool(MEDIA_SESSION_DIR), "media_notes": media_notes}}, ensure_ascii=False, indent=2))
         else:
             print(f"[x-thread] @{p['author']} / 1 post / start={start_id}")
             print(f"\n1. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}")
