@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.01.3"
+VERSION = "1.02.0"
 
 
 class Syndication:
@@ -325,8 +325,8 @@ def links_of(j) -> list:
 def media_of(j) -> list:
     """Photo/video descriptors from a syndication payload.
 
-    Only fixed X media hosts are accepted. Video descriptors keep MP4
-    variants only; HLS is deliberately excluded.
+    Only fixed X media hosts are accepted. Video bodies use MP4 variants;
+    the HLS playlist URL is kept only to look for caption tracks.
     """
     out = []
     for m in (j or {}).get("mediaDetails") or []:
@@ -342,8 +342,17 @@ def media_of(j) -> list:
         elif kind in ("video", "animated_gif"):
             vi = m.get("video_info") or {}
             variants = []
+            hls_url = None
             for v in vi.get("variants") or []:
-                if not isinstance(v, dict) or v.get("content_type") != "video/mp4":
+                if not isinstance(v, dict):
+                    continue
+                if v.get("content_type") == "application/x-mpegURL":
+                    url = v.get("url") or ""
+                    u = urlparse(url)
+                    if u.scheme == "https" and u.hostname == "video.twimg.com":
+                        hls_url = url
+                    continue
+                if v.get("content_type") != "video/mp4":
                     continue
                 url = v.get("url") or ""
                 u = urlparse(url)
@@ -362,6 +371,7 @@ def media_of(j) -> list:
                     "width": info.get("width"), "height": info.get("height"),
                     "duration_millis": vi.get("duration_millis"),
                     "variants": variants,
+                    "hls_url": hls_url,
                     "poster_url": m.get("media_url_https"),
                 })
     return out
@@ -928,17 +938,146 @@ def _fav_suffix(p: dict) -> str:
     return f" · fav {n}" if isinstance(n, int) else ""
 
 
+CAPTION_MAX_BYTES = 2 * 1024 * 1024
+CAPTION_MAX_CUES = 400
+
+
+def _video_get_text(url: str, max_bytes: int):
+    u = urlparse(url)
+    if u.scheme != "https" or u.hostname != "video.twimg.com":
+        raise ValueError("unexpected caption host")
+    req = u.path + (("?" + u.query) if u.query else "")
+    status, _h, body = VIDEO_CLIENT.get(
+        req, headers={"user-agent": USER_AGENT, "accept": "*/*"}, max_bytes=max_bytes)
+    if status != 200:
+        raise ValueError("caption fetch failed")
+    return body.decode("utf-8", "replace")
+
+
+def _parse_hls_attrs(line: str) -> dict:
+    attrs = {}
+    for m in re.finditer(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line):
+        attrs[m.group(1)] = m.group(2).strip('"')
+    return attrs
+
+
+def _choose_caption_track(master: str, base_url: str):
+    tracks = []
+    for line in master.splitlines():
+        if line.startswith("#EXT-X-MEDIA:") and "TYPE=SUBTITLES" in line:
+            a = _parse_hls_attrs(line)
+            uri = a.get("URI")
+            if not uri:
+                continue
+            url = urljoin(base_url, uri)
+            if urlparse(url).hostname != "video.twimg.com":
+                continue
+            lang = (a.get("LANGUAGE") or "").lower()
+            auto = "auto-generated" in (a.get("CHARACTERISTICS") or "") or "auto-generated" in (a.get("NAME") or "")
+            tracks.append({"language": lang or "und", "name": a.get("NAME") or lang,
+                           "auto_generated": auto, "url": url})
+    if not tracks:
+        return None
+    def rank(t):
+        lang_rank = {"ja": 0, "en": 1}.get(t["language"], 2)
+        return (lang_rank, 1 if t["auto_generated"] else 0)
+    return sorted(tracks, key=rank)[0]
+
+
+def _parse_vtt(text: str) -> list:
+    cues = []
+    blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n"))
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        timing = None
+        body_lines = []
+        for ln in lines:
+            m = re.match(r"(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->", ln)
+            if m:
+                timing = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            elif timing is not None and not ln.startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                body_lines.append(re.sub(r"<[^>]+>", "", ln))
+        if timing is None or not body_lines:
+            continue
+        body = htmlmod.unescape(" ".join(body_lines)).strip()
+        body = re.sub(r"\s+", " ", body)
+        if not body:
+            continue
+        # Rolling auto-captions repeat a growing prefix; keep the longest.
+        if cues and (body.startswith(cues[-1]["text"]) or cues[-1]["text"].startswith(body)):
+            if len(body) > len(cues[-1]["text"]):
+                cues[-1]["text"] = body
+            continue
+        if cues and body == cues[-1]["text"]:
+            continue
+        cues.append({"start_seconds": timing, "text": body})
+        if len(cues) >= CAPTION_MAX_CUES:
+            break
+    return cues
+
+
+def fetch_captions(m: dict):
+    """Return caption dict or None. Text only; nothing is saved."""
+    hls = m.get("hls_url")
+    if not hls:
+        return None
+    try:
+        master = _video_get_text(hls, 512 * 1024)
+        track = _choose_caption_track(master, hls)
+        if not track:
+            return None
+        playlist = _video_get_text(track["url"], 512 * 1024)
+        segment_urls = []
+        for line in playlist.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                url = urljoin(track["url"], line)
+                if urlparse(url).hostname == "video.twimg.com":
+                    segment_urls.append(url)
+        if not segment_urls:
+            return None
+        cues, total = [], 0
+        for url in segment_urls[:20]:
+            text = _video_get_text(url, CAPTION_MAX_BYTES)
+            total += len(text.encode("utf-8", "ignore"))
+            if total > CAPTION_MAX_BYTES:
+                break
+            cues.extend(_parse_vtt(text))
+            if len(cues) >= CAPTION_MAX_CUES:
+                cues = cues[:CAPTION_MAX_CUES]
+                break
+        if not cues:
+            return None
+        return {"language": track["language"], "name": track["name"],
+                "auto_generated": track["auto_generated"], "cues": cues,
+                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES}
+    except Exception:
+        return None
+
+
+
 def _media_line(f: dict) -> str:
     if f.get("type") == "photo":
         dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
         return f"[media] photo {dims} -> {f['path']} (temporary; discard after textification)".replace("  ", " ")
     times = ",".join(f"{t:.1f}s" for t in f.get("frame_times") or [])
-    return (
+    line = (
         f"[media] {f.get('type','video')} {f.get('duration_seconds')}s "
         f"{f.get('width')}x{f.get('height')} -> contact sheet" + (f" ({f['sheet_index']}/{f['sheet_count']})" if f.get("sheet_count",1)>1 else "") + f" {f['path']} "
         f"(frames: {times}; audio: {f.get('audio_status')}; "
         "MP4 already discarded; discard sheet after textification)"
     )
+    cap = f.get("captions")
+    if cap:
+        label = cap.get("name") or cap.get("language")
+        lines = [line, f"[captions] {label}" + (" (X auto-generated; may contain errors)" if cap.get("auto_generated") else " (X caption track)")]
+        for cue in cap.get("cues") or []:
+            sec = cue["start_seconds"]
+            lines.append(f"{sec//60:02d}:{sec%60:02d} {cue['text']}")
+        if cap.get("truncated"):
+            lines.append("[captions truncated at the safety cap]")
+        return "\n".join(lines)
+    return line
 
 
 def _choose_variant(m: dict, duration: float):
@@ -1018,7 +1157,7 @@ def _clip_video(post_id: str, index: int, m: dict):
         max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
         tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
         step = {1: 5.0, 2: 2.0, 3: 1.0}.get(MEDIA_ACCURACY, 5.0)
-        count = max(1, min(max_frames, math.ceil(duration / step)))
+        count = max(1, min(max_frames, max(6 if duration >= 3 else 1, math.ceil(duration / step))))
         times = [duration * (i + 0.5) / count for i in range(count)]
         frame_paths = []
         for i, t in enumerate(times):
@@ -1043,6 +1182,7 @@ def _clip_video(post_id: str, index: int, m: dict):
                 frame_paths=[fp];times=[0.0]
         if not frame_paths:
             raise ValueError("no frames could be extracted")
+        captions = fetch_captions(m) if m.get("type") == "video" else None
         sheets = []
         chunks = [(frame_paths[i:i+12], times[i:i+12]) for i in range(0, len(frame_paths), 12)]
         for si, (chunk_paths, chunk_times) in enumerate(chunks, 1):
@@ -1055,7 +1195,8 @@ def _clip_video(post_id: str, index: int, m: dict):
                 "duration_seconds": round(duration, 1),
                 "path": sheet, "frame_times": [round(t, 1) for t in chunk_times],
                 "sheet_index": si, "sheet_count": len(chunks),
-                "audio_status": "untranscribed (no caption track in payload; burned-in subtitles may be read from frames)",
+                "audio_status": ("X caption track below" if captions else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
+                "captions": captions if si == 1 else None,
                 "accuracy": MEDIA_ACCURACY, "temporary": True,
             })
         return sheets
@@ -1078,13 +1219,16 @@ def fetch_media(posts) -> list:
     has_video = any(m.get("type") != "photo" for p in posts for m in (p.get("media") or []))
     video_ready = True
     if has_video:
+        missing = []
+        if not shutil.which("ffmpeg"):
+            missing.append("ffmpeg")
         try:
             import PIL  # noqa: F401
-            video_ready = bool(shutil.which("ffmpeg"))
         except Exception:
-            video_ready = False
-        if not video_ready:
-            notes.append("video clipping skipped: ffmpeg and Pillow are required")
+            missing.append("Pillow")
+        video_ready = not missing
+        if missing:
+            notes.append("video clipping skipped: missing " + " and ".join(missing) + " (required for video contact sheets)")
     for p in posts:
         files = []
         for i, m in enumerate(p.get("media") or []):

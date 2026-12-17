@@ -10,7 +10,7 @@
 2. `bin/x_thread.py`: only two removals — (a) the `--direct-network` add_argument block, (b) the `if args.direct_network:` lines in main(). Everything else byte-identical to upstream (pre-edit MD5 615fbe927b57ac8d17c6bf0e6cf919f2). DIRECT_NETWORK stays False permanently; its internal branches are unreachable. py_compile verified after edit.
 3. `CONNECTOR.md`: the upstream direct-network measured-notes section was replaced with a short "NOT INSTALLED" note; the exit-code-3 recovery line and the --media direct clause were aligned to the local rule.
 4. `README.md`: the --direct-network bullet now notes the local removal.
-5. `../..//custom-skills/x_post_fetch/SKILL.md`: upstream browser fallback replaced with the local rule — on failure report 「muse-tanじゃだめだった」 + reason category and stop; no browser fallback for X, no direct-network proposal.
+5. `../..//custom-skills/x_post_fetch/SKILL.md`: upstream browser fallback replaced with the local rule — on failure report `Could not fetch this post: <reason>.` + reason category and stop; no browser fallback for X, no direct-network proposal.
 
 ## Rationale (user decision, 2026-12-03)
 
@@ -44,3 +44,5 @@ Direct-network would require flipping the global Direct network protocols > "oth
 ## ThreadClipperX v1.01.3 (2026-12-18)
 
 - Carbon fourth-round fix: note candidate length measured after stripping trailing ellipsis/t.co on both sides, staged by mention handling, so truncated text no longer self-matches.
+
+- v1.02.0 (2026-12-18): HLS caption-track extraction (text only, auto-generated labelled, host/size/cue caps), offline tests, byline changed to MeiMei, failure wording neutralised, verification log post IDs withheld, README accuracy/role wording corrected, missing-dependency distinction, minimum 6 frames for short videos.
