@@ -40,6 +40,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import shutil
 import subprocess
 import tempfile
@@ -47,7 +48,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote, urljoin
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -129,6 +130,10 @@ def status_target(url: str):
 # There is deliberately no direct-network mode in ThreadClipperX.
 
 
+class ResponseTooLarge(ValueError):
+    pass
+
+
 class KeepAliveHTTPS:
     """One reusable HTTPS connection to a single host, proxy-aware."""
 
@@ -149,7 +154,7 @@ class KeepAliveHTTPS:
             )
             headers = {}
             if pu.username:
-                raw = f"{pu.username}:{pu.password or ''}".encode()
+                raw = f"{unquote(pu.username)}:{unquote(pu.password or '')}".encode()
                 headers["Proxy-Authorization"] = (
                     "Basic " + base64.b64encode(raw).decode()
                 )
@@ -170,7 +175,7 @@ class KeepAliveHTTPS:
                 pass
             self.conn = None
 
-    def get(self, path: str, headers: dict):
+    def get(self, path: str, headers: dict, max_bytes: int = 8 * 1024 * 1024):
         """GET path on this host. Return (status, headers, body bytes).
 
         Same-host redirects are followed (up to 5), matching the old
@@ -179,30 +184,38 @@ class KeepAliveHTTPS:
         connections dropped by the server.
         """
         for _hop in range(6):
-            status, resp_headers, body = self._get_once(path, headers)
+            status, resp_headers, body = self._get_once(path, headers, max_bytes)
             location = resp_headers.get("location") if resp_headers else None
             if status not in (301, 302, 303, 307, 308) or not location:
                 return status, resp_headers, body
-            lu = urlparse(location)
-            if lu.hostname and lu.hostname != self.host:
+            lu = urlparse(urljoin(f"https://{self.host}{path}", location))
+            if lu.scheme != "https" or lu.hostname != self.host:
                 return status, resp_headers, body
             path = lu.path or "/"
             if lu.query:
                 path += "?" + lu.query
         return status, resp_headers, body
 
-    def _get_once(self, path: str, headers: dict):
+    def _get_once(self, path: str, headers: dict, max_bytes: int):
         for attempt in range(2):
             try:
                 if self.conn is None:
                     self._open()
                 self.conn.request("GET", path, headers=headers)
                 res = self.conn.getresponse()
-                body = res.read()
+                length = res.headers.get("content-length")
+                if length and length.isdigit() and int(length) > max_bytes:
+                    raise ResponseTooLarge(f"response exceeds {max_bytes} bytes")
+                body = res.read(max_bytes + 1)
+                if len(body) > max_bytes:
+                    raise ResponseTooLarge(f"response exceeds {max_bytes} bytes")
                 out = (res.status, res.headers, body)
                 if res.will_close:
                     self.close()
                 return out
+            except ResponseTooLarge:
+                self.close()
+                raise
             except Exception:
                 self.close()
                 if attempt == 1:
@@ -222,9 +235,11 @@ MEDIA_VARIANT = "small"
 MEDIA_MAX_FILES = 20
 MEDIA_MAX_VIDEOS = 4
 MEDIA_MAX_BYTES = 20 * 1024 * 1024
+SYND_MAX_BYTES = 2 * 1024 * 1024
+PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.00.0"
+VERSION = "1.00.1"
 
 
 class Syndication:
@@ -235,25 +250,30 @@ class Syndication:
         try:
             status, _headers, body = SYND_CLIENT.get(
                 path,
-                headers={"user-agent": USER_AGENT, "accept": "application/json"},
+                headers={"user-agent": USER_AGENT, "accept": "application/json"}, max_bytes=SYND_MAX_BYTES,
             )
         except Exception:
-            return None
+            return {"__status": "transport", "reason_category": "route"}
         if status != 200:
-            return {"__status": status}
+            category = "post" if status in (401, 403, 404, 410) else "route"
+            return {"__status": status, "reason_category": category}
         text = body.decode("utf-8", "replace")
         if len(text) <= 2:
-            return {"__status": "empty"}
+            return {"__status": "empty", "reason_category": "post"}
         try:
             data = json.loads(text)
         except Exception:
-            return None
+            return {"__status": "parse", "reason_category": "route"}
+        if isinstance(data, dict) and (
+            data.get("__typename") == "TweetTombstone" or "tombstone" in data
+        ):
+            return {"__status": "tombstone", "reason_category": "post"}
         if (
             not isinstance(data, dict)
             or not isinstance(data.get("id_str"), str)
             or not data["id_str"].isdigit()
         ):
-            return None
+            return {"__status": "unexpected", "reason_category": "route"}
         return data
 
 
@@ -270,7 +290,7 @@ def fetch_page(post_id: str, author: str) -> str:
                 "user-agent": USER_AGENT,
                 "accept": "text/html,application/xhtml+xml,*/*;q=0.8",
                 "accept-language": "en",
-            },
+            }, max_bytes=PAGE_MAX_BYTES,
         )
     except Exception:
         return ""
@@ -596,7 +616,7 @@ def adopt(t: Thread, post: dict, known: set) -> bool:
             t.posts.append(post)
             known.add(post["id"])
             return True
-    elif post["parent"] and post["parent"] in known:
+    if post["parent"] and post["parent"] in known:
         t.replies.append(post)
         known.add(post["id"])
         return False
@@ -635,16 +655,19 @@ def build(start_id: str) -> Thread:
 
     # Feature 1, up: walk to the root.
     cur = start_id
+    start_reason = "post"
     while cur and cur not in known and len(t.posts) < 500:
         known.add(cur)
         j = SYND.fetch(cur)
         if not j or "__status" in j:
+            if cur == start_id and isinstance(j, dict):
+                start_reason = j.get("reason_category") or "post"
             t.excluded += 1
             break
         t.posts.append(to_tweet(j))
         cur = t.posts[-1]["parent"]
     if not t.posts:
-        raise LookupError("start post unavailable")
+        raise LookupError(start_reason)
     t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
     dlog(f"up-walk: start={start_id} posts={len(t.posts)} root={t.posts[0]['id']}")
 
@@ -743,7 +766,7 @@ def build(start_id: str) -> Thread:
                 entry["q"]["author"] = (j.get("user") or {}).get("screen_name") or entry["q"]["author"]
                 entry["q"]["text"] = j.get("text") or entry["q"]["text"]
                 entry["q"]["links"] = links_of(j)
-                entry["q"]["media"] = photos_of(j)
+                entry["q"]["media"] = media_of(j)
                 if isinstance(j.get("favorite_count"), int):
                     entry["q"]["favorite_count"] = j["favorite_count"]
             qt = j.get("quoted_tweet") or {}
@@ -786,17 +809,52 @@ def _media_session() -> str:
     if MEDIA_SESSION_DIR is None:
         MEDIA_SESSION_DIR = tempfile.mkdtemp(prefix="threadclipperx-")
         os.chmod(MEDIA_SESSION_DIR, 0o700)
+        with open(os.path.join(MEDIA_SESSION_DIR, ".threadclipperx-session"), "w", encoding="utf-8") as fh:
+            fh.write(f"pid={os.getpid()} created={int(time.time())}\n")
     return MEDIA_SESSION_DIR
 
 
 def cleanup_session(path: str) -> bool:
     """Delete one ThreadClipperX temp session and verify it is gone."""
+    if os.path.islink(path):
+        raise ValueError("not a ThreadClipperX temporary session")
     real = os.path.realpath(path)
     parent = os.path.realpath(tempfile.gettempdir())
     if os.path.dirname(real) != parent or not os.path.basename(real).startswith("threadclipperx-"):
         raise ValueError("not a ThreadClipperX temporary session")
     shutil.rmtree(real, ignore_errors=True)
     return not os.path.exists(real)
+
+
+def gc_old_sessions(max_age_seconds: int = 3600) -> int:
+    """Remove marked, own, stale sessions; never follow symlinks."""
+    removed = 0
+    parent = tempfile.gettempdir()
+    now = time.time()
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.startswith("threadclipperx-"):
+            continue
+        path = os.path.join(parent, name)
+        try:
+            st = os.lstat(path)
+            if os.path.islink(path) or not os.path.isdir(path):
+                continue
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                continue
+            if now - st.st_mtime < max_age_seconds:
+                continue
+            if not os.path.isfile(os.path.join(path, ".threadclipperx-session")):
+                continue
+            shutil.rmtree(path)
+            if not os.path.exists(path):
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _fav_suffix(p: dict) -> str:
@@ -866,7 +924,7 @@ def _clip_video(post_id: str, index: int, m: dict):
     u = urlparse(variant["url"])
     req = u.path + (("?" + u.query) if u.query else "")
     status, _h, body = VIDEO_CLIENT.get(
-        req, headers={"user-agent": USER_AGENT, "accept": "video/mp4,*/*"})
+        req, headers={"user-agent": USER_AGENT, "accept": "video/mp4,*/*"}, max_bytes=VIDEO_MAX_BYTES)
     if status != 200 or not body or len(body) > VIDEO_MAX_BYTES:
         raise ValueError("video download failed or oversize")
     if len(body) < 12 or body[4:8] != b"ftyp":
@@ -884,12 +942,16 @@ def _clip_video(post_id: str, index: int, m: dict):
         count = max(1, min(max_frames, math.ceil(duration / 5)))
         times = [duration * (i + 0.5) / count for i in range(count)]
         frame_paths = []
+        deadline = time.monotonic() + 45
         for i, t in enumerate(times):
             fp = os.path.join(frames_dir, f"{i:02d}.jpg")
             cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}",
                    "-i", mp4, "-frames:v", "1", "-vf", f"scale={tile_width}:-2",
                    "-q:v", "3", fp]
-            subprocess.run(cmd, check=True, timeout=60,
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ffmpeg total time limit exceeded")
+            subprocess.run(cmd, check=True, timeout=remaining,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if os.path.isfile(fp) and os.path.getsize(fp) > 0:
                 frame_paths.append(fp)
@@ -922,7 +984,18 @@ def fetch_media(posts) -> list:
     Sets p["media_files"]. The MP4 and individual frames never survive
     this function; photos/contact sheets survive only until --cleanup.
     """
-    notes, failed, count, videos, capped = [], 0, 0, 0, False
+    global MEDIA_SESSION_DIR
+    notes, failed, count, videos, capped, saved = [], 0, 0, 0, False, 0
+    has_video = any(m.get("type") != "photo" for p in posts for m in (p.get("media") or []))
+    video_ready = True
+    if has_video:
+        try:
+            import PIL  # noqa: F401
+            video_ready = bool(shutil.which("ffmpeg"))
+        except Exception:
+            video_ready = False
+        if not video_ready:
+            notes.append("video clipping skipped: ffmpeg and Pillow are required")
     for p in posts:
         files = []
         for i, m in enumerate(p.get("media") or []):
@@ -936,7 +1009,7 @@ def fetch_media(posts) -> list:
                         raise ValueError("unexpected photo host")
                     status, _h, body = MEDIA_CLIENT.get(
                         u.path + f"?name={MEDIA_VARIANT}",
-                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"})
+                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"}, max_bytes=MEDIA_MAX_BYTES)
                     if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
                         raise ValueError("photo download failed or oversize")
                     ext = os.path.splitext(u.path)[1].lower()
@@ -949,12 +1022,15 @@ def fetch_media(posts) -> list:
                                   "height": m.get("height"), "path": path,
                                   "temporary": True})
                 else:
+                    if not video_ready:
+                        continue
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
                         continue
                     files.append(_clip_video(p["id"], i + 1, m))
                     videos += 1
                 count += 1
+                saved += 1
             except Exception as e:
                 failed += 1
                 notes.append(f"media clip failed for post {p['id']}: {e}")
@@ -962,6 +1038,10 @@ def fetch_media(posts) -> list:
             p["media_files"] = files
     if capped:
         notes.append("media clipping stopped at the run cap; later media was not fetched.")
+    if saved == 0 and MEDIA_SESSION_DIR:
+        shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
+        if not os.path.exists(MEDIA_SESSION_DIR):
+            MEDIA_SESSION_DIR = None
     if MEDIA_SESSION_DIR:
         notes.append(
             f"temporary media session: {MEDIA_SESSION_DIR} — read it, write the "
@@ -1117,7 +1197,20 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"ThreadClipperX {VERSION}")
     args = ap.parse_args(argv)
 
-    global MEDIA_ENABLED, MEDIA_ACCURACY
+    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR
+    MEDIA_ENABLED = False
+    MEDIA_ACCURACY = 1
+    MEDIA_SESSION_DIR = None
+    gc_old_sessions()
+    def _terminate(signum, _frame):
+        if MEDIA_SESSION_DIR:
+            shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
+        raise SystemExit(128 + signum)
+    try:
+        signal.signal(signal.SIGTERM, _terminate)
+        signal.signal(signal.SIGINT, _terminate)
+    except (ValueError, OSError):
+        pass
     if args.cleanup:
         try:
             ok = cleanup_session(args.cleanup)
@@ -1141,8 +1234,9 @@ def main(argv=None) -> int:
     if args.mode == "post":
         j = SYND.fetch(start_id)
         if not j or "__status" in j:
-            print(f"error: post {start_id} unavailable via syndication", file=sys.stderr)
-            return 3
+            category = (j or {}).get("reason_category") or "post"
+            print(f"error: post {start_id} unavailable via syndication reason_category={category}", file=sys.stderr)
+            return 4 if category == "route" else 3
         p = to_tweet(j)
         media_notes = []
         if MEDIA_ENABLED:
@@ -1176,9 +1270,10 @@ def main(argv=None) -> int:
 
     try:
         t = build(start_id)
-    except LookupError:
-        print(f"error: start post {start_id} unavailable via syndication", file=sys.stderr)
-        return 3
+    except LookupError as e:
+        category = str(e) if str(e) in ("post", "route") else "post"
+        print(f"error: start post {start_id} unavailable via syndication reason_category={category}", file=sys.stderr)
+        return 4 if category == "route" else 3
 
     if MEDIA_ENABLED:
         t.media_notes = fetch_media(list(t.posts) + list(t.ancestors) + list(t.quoted))

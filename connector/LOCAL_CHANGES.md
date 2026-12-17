@@ -24,3 +24,7 @@ Direct-network would require flipping the global Direct network protocols > "oth
 - Added video/GIF clipping: fixed `video.twimg.com` MP4 only, HLS excluded, duration/size caps, timestamped contact sheet, MP4/frames deleted inside the helper, audio reported untranscribed when no caption track is present.
 - Added `--media-accuracy 1|2|3` for one-step acquisition improvement after a correction.
 - `bin/x_thread.py` is now only a compatibility wrapper; `bin/threadclipperx.py` is the implementation.
+
+## ThreadClipperX v1.00.1 (2026-12-17)
+
+- Carbon audit set 1: bounded HTTP response reads, proxy credential decoding, same-host redirect resolution, quoted-video retention, author replies to readers, post/route exit-code separation, media prechecks, empty-session removal, signal cleanup, and marked stale-session GC.
