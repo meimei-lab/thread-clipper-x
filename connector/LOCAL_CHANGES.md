@@ -40,3 +40,7 @@ Direct-network would require flipping the global Direct network protocols > "oth
 ## ThreadClipperX v1.01.2 (2026-12-18)
 
 - Carbon third-round fixes: single-encoded JSON neutralisation before unescape merge, wrapper module identity, quoted-quote Article fields, note guard removal, main state reset ordering, atomic-only content_state skip, cleanup trailing-slash symlink check, and doc wording.
+
+## ThreadClipperX v1.01.3 (2026-12-18)
+
+- Carbon fourth-round fix: note candidate length measured after stripping trailing ellipsis/t.co on both sides, staged by mention handling, so truncated text no longer self-matches.

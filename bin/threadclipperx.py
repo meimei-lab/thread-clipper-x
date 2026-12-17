@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.01.2"
+VERSION = "1.01.3"
 
 
 class Syndication:
@@ -476,17 +476,21 @@ def note_key(text: str) -> str:
     return normalized[:120]
 
 
+def _note_body(s: str) -> str:
+    s = re.sub(r"(?:\s*https?://t\.co/\w+)+\s*$", "", s, flags=re.I)
+    s = re.sub(r"…\s*$", "", s)
+    s = re.sub(r"(?:\s*https?://t\.co/\w+)+\s*$", "", s, flags=re.I)
+    return norm(s)
+
+
 def note_full_text(html: str, truncated: str, is_reply: bool = False):
-    base = re.sub(r"\s*https?://t\.co/\w+\s*$", "", truncated, flags=re.I)
-    base = re.sub(r"…\s*$", "", base).strip()
-    stripped_base = re.sub(r"^(@\w+\s+)+", "", base) if is_reply else base
-    min_len = min(len(norm(base)), len(norm(stripped_base)))
-    texts = [t for t in decode_json_strings(html) if len(norm(t)) > min_len]
-    if not texts:
+    all_texts = decode_json_strings(html)
+    if not all_texts:
         return None
     key = note_key(truncated)
     if len(key) < 40:
         return None
+    texts = [t for t in all_texts if len(_note_body(t)) > len(_note_body(truncated))]
     starts = [t for t in texts if norm(t).startswith(key)]
     if not starts:
         starts = [t for t in texts if norm(htmlmod.unescape(t)).startswith(norm(htmlmod.unescape(key)))]
@@ -495,9 +499,10 @@ def note_full_text(html: str, truncated: str, is_reply: bool = False):
         if stripped != truncated:
             key2 = note_key(stripped)
             if len(key2) >= 40:
-                starts = [t for t in texts if norm(t).startswith(key2)]
+                texts2 = [t for t in all_texts if len(_note_body(t)) > len(_note_body(stripped))]
+                starts = [t for t in texts2 if norm(t).startswith(key2)]
                 if not starts:
-                    starts = [t for t in texts if norm(htmlmod.unescape(t)).startswith(norm(htmlmod.unescape(key2)))]
+                    starts = [t for t in texts2 if norm(htmlmod.unescape(t)).startswith(norm(htmlmod.unescape(key2)))]
     if not starts:
         return None
     return max(starts, key=len)
