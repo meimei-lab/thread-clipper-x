@@ -28,3 +28,7 @@ Direct-network would require flipping the global Direct network protocols > "oth
 ## ThreadClipperX v1.00.1 (2026-12-17)
 
 - Carbon audit set 1: bounded HTTP response reads, proxy credential decoding, same-host redirect resolution, quoted-video retention, author replies to readers, post/route exit-code separation, media prechecks, empty-session removal, signal cleanup, and marked stale-session GC.
+
+## ThreadClipperX v1.01.0 (2026-12-17)
+
+- Carbon audit sets 2+3: removed the 15-second down-walk sleep (one page fetch, one refresh only when the post rest_id marker is absent, failures cached), min-known candidate floor, GIF duration measurement via ffmpeg, accuracy-linked frame interval/photo variant, 12-frame contact-sheet splitting with long-edge-minimising columns, i/web/status URLs, 15-20 digit IDs, raw-HTML-first long-form extraction, and note matching guards.

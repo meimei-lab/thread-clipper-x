@@ -56,19 +56,19 @@ USER_AGENT = (
 )
 CDN_HOST = "cdn.syndication.twimg.com"
 MAX_HOPS = 12
-PAGE_ATTEMPTS = 4
 SYND_TIMEOUT = 10
 PAGE_TIMEOUT = 20
 
 STATUS_URL = re.compile(
-    r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/([^/]+)/status(?:es)?/(\d+)"
+    r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/(?:i/web/status|([^/]+)/status(?:es)?)/(\d+)"
 )
 MIRROR_HOST = re.compile(r"^(?:api\.)?(?:fxtwitter|vxtwitter)\.com$")
-REST_ID_RE = re.compile(r'\\?"rest_id\\?":\\?"(\d{19})\\?"')
-CONVERSATION_RE = re.compile(r"conversationthread-(\d{19})")
+REST_ID_RE = re.compile(r'\\?"rest_id\\?":\\?"(\d{15,20})\\?"')
+CONVERSATION_RE = re.compile(r"conversationthread-(\d{15,20})")
 FALLBACK_ID_RE = re.compile(r"\b2\d{18}\b")
 TEXT_RE = re.compile(r'"text":"((?:[^"\\]|\\.)*)"')
 EXPANDED_RE = re.compile(r'"expanded_url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"url":"((?:[^"\\]|\\.)*)"')
+EXPANDED_RE_REV = re.compile(r'"url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"expanded_url":"((?:[^"\\]|\\.)*)"')
 
 
 def dlog(line: str) -> None:
@@ -91,6 +91,7 @@ def id_cmp_key(post_id: str):
 
 def status_target(url: str):
     """Return (author, start_id) for direct, mirror and oembed URLs."""
+    url = url.strip()
     m = STATUS_URL.search(url)
     if m:
         return m.group(1), m.group(2)
@@ -106,7 +107,7 @@ def status_target(url: str):
     if u.hostname == "publish.twitter.com":
         inner = parse_qs(u.query).get("url", [None])[0]
         if inner:
-            m = STATUS_URL.search(inner)
+            m = STATUS_URL.search(inner.strip())
             if m:
                 return m.group(1), m.group(2)
     if re.fullmatch(r"\d{5,25}", url.strip()):
@@ -239,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.00.1"
+VERSION = "1.01.0"
 
 
 class Syndication:
@@ -281,7 +282,11 @@ SYND = Syndication()
 
 
 def fetch_page(post_id: str, author: str) -> str:
-    """Fetch the unauthenticated x.com status page HTML, or '' on failure."""
+    return fetch_page_status(post_id, author)[0]
+
+
+def fetch_page_status(post_id: str, author: str):
+    """Fetch status page HTML and HTTP status (0 on transport failure)."""
     path = f"/{author}/status/{post_id}"
     try:
         status, headers, body = PAGE_CLIENT.get(
@@ -293,13 +298,13 @@ def fetch_page(post_id: str, author: str) -> str:
             }, max_bytes=PAGE_MAX_BYTES,
         )
     except Exception:
-        return ""
+        return "", 0
     if status != 200:
-        return ""
+        return "", status
     ct = (headers.get("content-type") or "").lower()
     if ct and "html" not in ct:
-        return ""
-    return body.decode("utf-8", "replace")
+        return "", status
+    return body.decode("utf-8", "replace"), status
 
 
 # --- payload shaping ---------------------------------------------------------
@@ -447,7 +452,11 @@ def json_str(raw: str):
 
 
 def decode_json_strings(html: str) -> list:
-    unescaped = html.replace('\\"', '"').replace("\\\\", "\\")
+    out = _decode_json_strings(html)
+    return out or _decode_json_strings(html.replace('\\"', '"').replace("\\\\", "\\"))
+
+
+def _decode_json_strings(unescaped: str) -> list:
     out = []
     for m in TEXT_RE.finditer(unescaped):
         v = json_str(m.group(1))
@@ -463,25 +472,39 @@ def note_key(text: str) -> str:
     return normalized[:120]
 
 
-def note_full_text(html: str, truncated: str):
-    texts = [t for t in decode_json_strings(html) if len(t) > len(truncated) + 20]
+def note_full_text(html: str, truncated: str, is_reply: bool = False):
+    base = re.sub(r"\s*https?://t\.co/\w+\s*$", "", truncated, flags=re.I)
+    base = re.sub(r"…\s*$", "", base).strip()
+    texts = [t for t in decode_json_strings(html) if len(norm(t)) > len(norm(base))]
     if not texts:
         return None
     key = note_key(truncated)
-    if not key:
+    if len(key) < 40:
         return None
     starts = [t for t in texts if norm(t).startswith(key)]
+    if not starts and is_reply:
+        stripped = re.sub(r"^(@\w+\s+)+", "", truncated)
+        if stripped != truncated:
+            key2 = note_key(stripped)
+            if len(key2) >= 40:
+                starts = [t for t in texts if norm(t).startswith(key2)]
     if not starts:
         return None
     return max(starts, key=len)
 
 
 def links_from_html(html: str) -> list:
-    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    out = _links_from_html(html)
+    return out or _links_from_html(html.replace('\\"', '"').replace("\\\\", "\\"))
+
+
+def _links_from_html(un: str) -> list:
     out, seen = [], set()
-    for m in EXPANDED_RE.finditer(un):
-        url = json_str(m.group(1))
-        tco = json_str(m.group(2))
+    pairs = [(m.group(1), m.group(2)) for m in EXPANDED_RE.finditer(un)]
+    pairs += [(m.group(2), m.group(1)) for m in EXPANDED_RE_REV.finditer(un)]
+    for raw_url, raw_tco in pairs:
+        url = json_str(raw_url)
+        tco = json_str(raw_tco)
         if url is None or tco is None or not tco.startswith("https://t.co/"):
             continue
         if tco in seen:
@@ -528,9 +551,14 @@ def _extract_json_array(text: str, start: int):
 
 
 def article_code_blocks(page_html: str) -> list:
+    codes = _article_code_blocks(page_html)
+    return codes or _article_code_blocks(page_html.replace('\\"', '"').replace("\\\\", "\\"))
+
+
+def _article_code_blocks(page_html: str) -> list:
     """Code blocks in an article render as x-article-code divs in the page
     HTML, outside content_state. Extract their plain text in order."""
-    un = page_html.replace('\\"', '"').replace("\\\\", "\\")
+    un = page_html
     codes = []
     for m in re.finditer(r'class="x-article-code group', un):
         pre_start = un.find("<pre", m.start())
@@ -546,7 +574,12 @@ def article_code_blocks(page_html: str) -> list:
 
 
 def article_full_text(html: str, title, preview):
-    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    return _article_full_text(html, title, preview) or _article_full_text(
+        html.replace('\\"', '"').replace("\\\\", "\\"), title, preview)
+
+
+def _article_full_text(html: str, title, preview):
+    un = html
     idx = un.find('"content_state"')
     if idx < 0:
         return None
@@ -648,9 +681,14 @@ def build(start_id: str) -> Thread:
         key = f"{author}/{post_id}"
         if key in pages:
             return pages[key]
-        html = fetch_page(post_id, author)
-        if html:
-            pages[key] = html
+        html, status = fetch_page_status(post_id, author)
+        marker = re.compile(r'\\?"rest_id\\?":\\?"' + re.escape(post_id) + r'\\?"')
+        if status not in (401, 403, 404, 410) and not marker.search(html):
+            time.sleep(1.5)
+            html2, _status2 = fetch_page_status(post_id, author)
+            if html2:
+                html = html2
+        pages[key] = html
         return html
 
     # Feature 1, up: walk to the root.
@@ -692,14 +730,8 @@ def build(start_id: str) -> Thread:
         if not t.posts:
             break
         newest = max(t.posts, key=lambda p: id_cmp_key(p["id"]))["id"]
-        cands = []
-        for attempt in range(PAGE_ATTEMPTS):
-            html = load_page(newest, t.posts[0]["author"])
-            cands = candidates_in(html, known, newest)
-            if cands:
-                break
-            dlog(f"thin page for {newest} len={len(html)} attempt={attempt}")
-            time.sleep(1.5 * (attempt + 1))
+        html = load_page(newest, t.posts[0]["author"])
+        cands = candidates_in(html, known, newest)
         if not cands:
             break
         added = probe(t, cands, known)
@@ -710,14 +742,14 @@ def build(start_id: str) -> Thread:
 
     # Feature 2: replies visible on the start page.
     if start_html:
-        extra = candidates_in(start_html, known, "0")
+        extra = candidates_in(start_html, known, min(known, key=id_cmp_key) if known else "0")
         if extra:
             probe(t, extra, known)
 
     # Feature 4: complete note tweets from their pages. Article posts take
     # the parallel path added in this port (title and preview only arrive
     # via syndication, the body lives in the page's content_state blocks).
-    for p in t.posts:
+    for p in t.posts + [p for p in t.ancestors if p["id"] == start_id]:
         if p["is_article"]:
             page_html = load_page(p["id"], p["author"])
             full = article_full_text(page_html, p["article_title"], p["article_preview"])
@@ -730,7 +762,7 @@ def build(start_id: str) -> Thread:
         if not p["is_note"]:
             continue
         page_html = load_page(p["id"], p["author"])
-        full = note_full_text(page_html, p["text"])
+        full = note_full_text(page_html, p["text"], is_reply=bool(p.get("parent")))
         if full and len(full) > len(p["text"]):
             p["full_text"] = full
             seen = {l["tco"] for l in p["links"]}
@@ -876,7 +908,7 @@ def _media_line(f: dict) -> str:
 
 
 def _choose_variant(m: dict, duration: float):
-    variants = sorted(m.get("variants") or [], key=lambda v: v.get("width") or 0)
+    variants = sorted(m.get("variants") or [], key=lambda v: (max(v.get("width") or 0, v.get("height") or 0), v.get("bitrate") or 0))
     usable = []
     for v in variants:
         est = (v.get("bitrate") or 0) * duration / 8
@@ -887,7 +919,7 @@ def _choose_variant(m: dict, duration: float):
         return None
     target = {1: 1024, 2: 1280, 3: 1920}.get(MEDIA_ACCURACY, 1024)
     for v in usable:
-        if (v.get("width") or 0) >= target:
+        if max(v.get("width") or 0, v.get("height") or 0) >= target:
             return v
     return usable[-1]
 
@@ -900,10 +932,12 @@ def _contact_sheet(frame_paths, times, out_path, tile_width):
         if im.width != tile_width:
             im = im.resize((tile_width, max(1, round(im.height * tile_width / im.width))))
         images.append(im)
-    cols = 3 if len(images) > 4 else max(1, len(images))
-    rows = math.ceil(len(images) / cols)
     label_h = 24
     cell_h = max(im.height for im in images) + label_h
+    cols = min(range(1, len(images) + 1), key=lambda c: (
+        max(c * tile_width, math.ceil(len(images) / c) * cell_h),
+        c * math.ceil(len(images) / c) - len(images))) if len(images) > 4 else max(1, len(images))
+    rows = math.ceil(len(images) / cols)
     sheet = Image.new("RGB", (cols * tile_width, rows * cell_h), "white")
     draw = ImageDraw.Draw(sheet)
     for i, (im, t) in enumerate(zip(images, times)):
@@ -916,9 +950,9 @@ def _contact_sheet(frame_paths, times, out_path, tile_width):
 
 def _clip_video(post_id: str, index: int, m: dict):
     duration = (m.get("duration_millis") or 0) / 1000
-    if duration <= 0 or duration > VIDEO_MAX_SECONDS:
+    if duration > VIDEO_MAX_SECONDS or (duration <= 0 and m.get("type") != "gif"):
         raise ValueError("video duration outside supported range")
-    variant = _choose_variant(m, duration)
+    variant = _choose_variant(m, duration or 10)
     if not variant:
         raise ValueError("no MP4 variant within size cap")
     u = urlparse(variant["url"])
@@ -937,9 +971,19 @@ def _clip_video(post_id: str, index: int, m: dict):
     try:
         with open(mp4, "wb") as fh:
             fh.write(body)
+        if duration <= 0:
+            probe = subprocess.run(["ffmpeg", "-nostdin", "-i", mp4], timeout=15,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            dm = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or "")
+            if not dm:
+                raise ValueError("GIF duration could not be measured")
+            duration = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
+            if duration <= 0 or duration > VIDEO_MAX_SECONDS:
+                raise ValueError("video duration outside supported range")
         max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
         tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
-        count = max(1, min(max_frames, math.ceil(duration / 5)))
+        step = {1: 5.0, 2: 2.0, 3: 1.0}.get(MEDIA_ACCURACY, 5.0)
+        count = max(1, min(max_frames, math.ceil(duration / step)))
         times = [duration * (i + 0.5) / count for i in range(count)]
         frame_paths = []
         deadline = time.monotonic() + 45
@@ -960,16 +1004,22 @@ def _clip_video(post_id: str, index: int, m: dict):
         times = [t for t in times if t is not None]
         if not frame_paths:
             raise ValueError("no frames could be extracted")
-        sheet = os.path.join(session, f"{post_id}-{index}-contact-sheet.jpg")
-        _contact_sheet(frame_paths, times, sheet, tile_width)
-        return {
-            "type": m["type"], "width": variant.get("width"),
-            "height": variant.get("height"),
-            "duration_seconds": round(duration, 1),
-            "path": sheet, "frame_times": [round(t, 1) for t in times],
-            "audio_status": "untranscribed (no caption track in payload; burned-in subtitles may be read from frames)",
-            "accuracy": MEDIA_ACCURACY, "temporary": True,
-        }
+        sheets = []
+        chunks = [(frame_paths[i:i+12], times[i:i+12]) for i in range(0, len(frame_paths), 12)]
+        for si, (chunk_paths, chunk_times) in enumerate(chunks, 1):
+            suffix = f"-{si}" if len(chunks) > 1 else ""
+            sheet = os.path.join(session, f"{post_id}-{index}-contact-sheet{suffix}.jpg")
+            _contact_sheet(chunk_paths, chunk_times, sheet, tile_width)
+            sheets.append({
+                "type": m["type"], "width": variant.get("width") or m.get("width"),
+                "height": variant.get("height") or m.get("height"),
+                "duration_seconds": round(duration, 1),
+                "path": sheet, "frame_times": [round(t, 1) for t in chunk_times],
+                "sheet_index": si, "sheet_count": len(chunks),
+                "audio_status": "untranscribed (no caption track in payload; burned-in subtitles may be read from frames)",
+                "accuracy": MEDIA_ACCURACY, "temporary": True,
+            })
+        return sheets
     finally:
         try:
             os.remove(mp4)
@@ -1007,9 +1057,19 @@ def fetch_media(posts) -> list:
                     u = urlparse(m["url"])
                     if u.hostname != "pbs.twimg.com":
                         raise ValueError("unexpected photo host")
+                    variant_name = {1: "small", 2: "medium", 3: "large"}.get(MEDIA_ACCURACY, "small")
+                    long_edge = max(m.get("width") or 0, m.get("height") or 0)
+                    if long_edge and long_edge <= 680:
+                        variant_name = "small"
+                    elif long_edge and long_edge <= 1200 and variant_name == "large":
+                        variant_name = "medium"
                     status, _h, body = MEDIA_CLIENT.get(
-                        u.path + f"?name={MEDIA_VARIANT}",
+                        u.path + f"?name={variant_name}",
                         headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"}, max_bytes=MEDIA_MAX_BYTES)
+                    if status != 200 and variant_name != "small":
+                        status, _h, body = MEDIA_CLIENT.get(
+                            u.path + "?name=small",
+                            headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"}, max_bytes=MEDIA_MAX_BYTES)
                     if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
                         raise ValueError("photo download failed or oversize")
                     ext = os.path.splitext(u.path)[1].lower()
@@ -1027,7 +1087,7 @@ def fetch_media(posts) -> list:
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
                         continue
-                    files.append(_clip_video(p["id"], i + 1, m))
+                    files.extend(_clip_video(p["id"], i + 1, m))
                     videos += 1
                 count += 1
                 saved += 1
@@ -1053,7 +1113,12 @@ def fetch_media(posts) -> list:
 
 
 def post_text(p: dict) -> str:
-    return expand_links(p.get("full_text") or p["text"], p["links"])
+    if p.get("full_text"):
+        return expand_links(p["full_text"], p["links"])
+    if p.get("is_article") and (p.get("article_title") or p.get("article_preview")):
+        parts = [x for x in (p.get("article_title"), p.get("article_preview")) if x]
+        return expand_links("\n\n".join(parts), p["links"])
+    return expand_links(p["text"], p["links"])
 
 
 def render(t: Thread) -> str:

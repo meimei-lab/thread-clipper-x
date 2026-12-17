@@ -44,7 +44,7 @@ python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "htt
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>" --mode post
 ```
 
-- Add `--media` to clip photos and videos into a private temporary session under `/tmp/threadclipperx-*`. Photos are the small variant. Videos/GIFs use an MP4 variant from `video.twimg.com` only (HLS excluded, 10-minute and 20MB caps), are reduced to a timestamped contact sheet, and the MP4 plus individual frames are deleted inside the helper. `--media-accuracy 1|2|3` raises frame density/resolution one step at a time after a correction. Audio is not guessed or transcribed locally; output states when it is untranscribed and burned-in subtitles may be read from frames.
+- Add `--media` to clip photos and videos into a private temporary session under `/tmp/threadclipperx-*`. Photos use small/medium/large by `--media-accuracy`, clamped to the original size with small fallback. Videos/GIFs use an MP4 variant from `video.twimg.com` only (HLS excluded, 10-minute and 20MB caps), are reduced to a timestamped contact sheet, and the MP4 plus individual frames are deleted inside the helper. `--media-accuracy 1|2|3` sets frame interval to 5s/2s/1s and splits contact sheets at 12 frames. Audio is not guessed or transcribed locally; output states when it is untranscribed and burned-in subtitles may be read from frames.
 
 After reading every temporary image and writing the text record, always run the cleanup command named in the notes/JSON diagnostics, including after a failed reading:
 

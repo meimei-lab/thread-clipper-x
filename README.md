@@ -11,7 +11,7 @@ python3 bin/threadclipperx.py "<X status URL>" --media
 python3 bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 ```
 
-- `--media-accuracy 1|2|3`：動画フレームの密度と大きさ。訂正が入ったら、関係する精度だけを1段上げて再取得します
+- `--media-accuracy 1|2|3`：動画フレームの間隔（5秒/2秒/1秒）と大きさ、写真のサイズ（small/medium/large）に連動します。コンタクトシートは最大12フレームで分割します
 - `--json`：構造化出力。一時セッションと破棄要否も含みます
 - `--mode post`：投稿1件だけを速く読む。長文は途中で切れる可能性があります
 
