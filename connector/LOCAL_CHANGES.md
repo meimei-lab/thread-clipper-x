@@ -1,0 +1,26 @@
+# Local changes from upstream (this household)
+
+- Source: github.com/nyanshiba/muse-tan @ d933b691d4555c32b594f914236bef70e7cd9c0e (MIT)
+- Installed: 2026-12-03, after a full static audit of all code by Muse and one live --mode post test.
+- Installed scope: only `custom.x_thread` and `x_post_fetch`. Upstream AGENTS.md and all other skills/connectors were NOT imported.
+
+## Diffs from upstream
+
+1. `bin/directnet.py` and `bin/zone.hosts`: not installed (direct-network removal, Plan B).
+2. `bin/x_thread.py`: only two removals — (a) the `--direct-network` add_argument block, (b) the `if args.direct_network:` lines in main(). Everything else byte-identical to upstream (pre-edit MD5 615fbe927b57ac8d17c6bf0e6cf919f2). DIRECT_NETWORK stays False permanently; its internal branches are unreachable. py_compile verified after edit.
+3. `CONNECTOR.md`: the upstream direct-network measured-notes section was replaced with a short "NOT INSTALLED" note; the exit-code-3 recovery line and the --media direct clause were aligned to the local rule.
+4. `README.md`: the --direct-network bullet now notes the local removal.
+5. `../..//custom-skills/x_post_fetch/SKILL.md`: upstream browser fallback replaced with the local rule — on failure report 「muse-tanじゃだめだった」 + reason category and stop; no browser fallback for X, no direct-network proposal.
+
+## Rationale (user decision, 2026-12-03)
+
+Direct-network would require flipping the global Direct network protocols > "other TCP connections" setting from Deny to Ask (category-wide, not per-host/per-connector), for zero benefit since the proxy route works. If the proxy route ever dies, an X-only hardened direct variant (3 pinned hosts, port 443 only, DoH removed) is the reserved redesign.
+
+## ThreadClipperX v1.00.0 (2026-12-17)
+
+- Renamed the publishable derivative ThreadClipperX; upstream MIT attribution retained in README/LICENSE.
+- Deleted all remaining dormant direct-network branches; no direct-network code remains.
+- `--media` no longer retains photos. Photos and video contact sheets live only in a private temporary session and require verified `--cleanup`.
+- Added video/GIF clipping: fixed `video.twimg.com` MP4 only, HLS excluded, duration/size caps, timestamped contact sheet, MP4/frames deleted inside the helper, audio reported untranscribed when no caption track is present.
+- Added `--media-accuracy 1|2|3` for one-step acquisition improvement after a correction.
+- `bin/x_thread.py` is now only a compatibility wrapper; `bin/threadclipperx.py` is the implementation.

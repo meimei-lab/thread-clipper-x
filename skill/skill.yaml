@@ -1,0 +1,5 @@
+name: "x_post_fetch"
+title: "Read X Posts and Threads with ThreadClipperX"
+description: "Read an X post/thread, quotes and articles, and temporarily clip images/videos into text records with verified media discard, without opening the browser."
+category: "Work and knowledge"
+include_in_prompt: true

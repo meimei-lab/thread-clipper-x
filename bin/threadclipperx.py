@@ -1,0 +1,1202 @@
+#!/usr/bin/env python3
+"""ThreadClipperX: fetch an X post/thread and clip media to text records.
+
+Derived from nyanshiba/muse-tan x_thread (MIT), audited and cut down by
+MeiMei and Muse. The engine is plain HTTPS only:
+
+  - cdn.syndication.twimg.com/tweet-result for post bodies (no auth)
+  - x.com status pages (unauthenticated HTML) only as an ID index and as
+    the source for note-tweet full text. Raw HTML never leaves this script.
+
+Features (same numbering as the original):
+  1. Whole tree: walk up via in_reply_to_status_id_str to the root, then
+     extend down along the author's self-reply chain.
+  2. Replies by others, separated from the thread body.
+  3. Quoted posts, followed until no new quote appears.
+  4. Note tweets: full text recovered from the page HTML, t.co expanded.
+
+With --media, photos and videos are fetched only into a private temporary
+session. Videos are reduced to a timestamped contact sheet and the MP4 is
+deleted immediately. After reading the temporary images and writing a text
+record, run --cleanup <session-dir>; cleanup verifies that the session is
+gone. No X image or video is retained by design.
+
+Usage:
+  threadclipperx.py <status-url | post-id> [--json] [--mode thread|post] [--media]
+  threadclipperx.py --cleanup /tmp/threadclipperx-... 
+
+Exit codes: 0 ok, 2 bad target, 3 start post unavailable, 4 fetch failed.
+Debug: X_THREAD_DEBUG=1 appends diagnostics to $X_THREAD_LOG
+(default /tmp/x-thread.log) and the rendered digest to $X_THREAD_RENDER
+(default /tmp/x-thread-render.txt).
+"""
+
+import argparse
+import base64
+import html as htmlmod
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import sys
+import time
+import urllib.request
+import urllib.error
+from urllib.parse import urlparse, parse_qs
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+CDN_HOST = "cdn.syndication.twimg.com"
+MAX_HOPS = 12
+PAGE_ATTEMPTS = 4
+SYND_TIMEOUT = 10
+PAGE_TIMEOUT = 20
+
+STATUS_URL = re.compile(
+    r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/([^/]+)/status(?:es)?/(\d+)"
+)
+MIRROR_HOST = re.compile(r"^(?:api\.)?(?:fxtwitter|vxtwitter)\.com$")
+REST_ID_RE = re.compile(r'\\?"rest_id\\?":\\?"(\d{19})\\?"')
+CONVERSATION_RE = re.compile(r"conversationthread-(\d{19})")
+FALLBACK_ID_RE = re.compile(r"\b2\d{18}\b")
+TEXT_RE = re.compile(r'"text":"((?:[^"\\]|\\.)*)"')
+EXPANDED_RE = re.compile(r'"expanded_url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"url":"((?:[^"\\]|\\.)*)"')
+
+
+def dlog(line: str) -> None:
+    if os.environ.get("X_THREAD_DEBUG") != "1":
+        return
+    path = os.environ.get("X_THREAD_LOG", "/tmp/x-thread.log")
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
+    except OSError:
+        pass
+
+
+def id_cmp_key(post_id: str):
+    # Snowflake IDs exceed float/int53 safety in some languages. Python ints
+    # are exact, but keep the original length-then-lexicographic rule so the
+    # ordering matches the reference implementation bit for bit.
+    return (len(post_id), post_id)
+
+
+def status_target(url: str):
+    """Return (author, start_id) for direct, mirror and oembed URLs."""
+    m = STATUS_URL.search(url)
+    if m:
+        return m.group(1), m.group(2)
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return None
+    if u.hostname and MIRROR_HOST.match(u.hostname):
+        m = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", u.path)
+        if m:
+            return m.group(1), m.group(2)
+        return None
+    if u.hostname == "publish.twitter.com":
+        inner = parse_qs(u.query).get("url", [None])[0]
+        if inner:
+            m = STATUS_URL.search(inner)
+            if m:
+                return m.group(1), m.group(2)
+    if re.fullmatch(r"\d{5,25}", url.strip()):
+        return None, url.strip()
+    return None
+
+# --- transport ---------------------------------------------------------------
+# The original chains its syndication calls over a single keep-alive
+# connection, and the pages arrive over the host fetch, so a whole thread
+# costs about two TCP connections (NAT-friendly by design). urllib has no
+# connection pool (every urlopen is a fresh TCP+TLS session), so this port
+# keeps one http.client connection per host instead: one persistent
+# connection for the syndication host, one for x.com. Calls stay
+# serialized, one at a time, in order, as in the original.
+#
+# The environment's HTTPS proxy is honored with an explicit CONNECT
+# tunnel. A plain direct TLS connection from some sandboxes fails, so
+# the tunnel setup is deliberate; with no proxy configured the same code
+# connects directly.
+#
+# There is deliberately no direct-network mode in ThreadClipperX.
+
+
+class KeepAliveHTTPS:
+    """One reusable HTTPS connection to a single host, proxy-aware."""
+
+    def __init__(self, host: str, timeout: float):
+        self.host = host
+        self.timeout = timeout
+        self.conn = None
+
+    def _open(self):
+        proxy = None
+        if not urllib.request.proxy_bypass(self.host):
+            proxies = urllib.request.getproxies()
+            proxy = proxies.get("https") or proxies.get("http")
+        if proxy:
+            pu = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+            conn = http.client.HTTPSConnection(
+                pu.hostname, pu.port or 80, timeout=self.timeout
+            )
+            headers = {}
+            if pu.username:
+                raw = f"{pu.username}:{pu.password or ''}".encode()
+                headers["Proxy-Authorization"] = (
+                    "Basic " + base64.b64encode(raw).decode()
+                )
+            conn.set_tunnel(self.host, 443, headers=headers)
+        else:
+            conn = http.client.HTTPSConnection(
+                self.host, 443, timeout=self.timeout
+            )
+        conn.connect()
+        dlog(f"connect {self.host}")
+        self.conn = conn
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def get(self, path: str, headers: dict):
+        """GET path on this host. Return (status, headers, body bytes).
+
+        Same-host redirects are followed (up to 5), matching the old
+        urllib behaviour. Raises on transport failure after one retry
+        on a fresh connection, which also covers stale keep-alive
+        connections dropped by the server.
+        """
+        for _hop in range(6):
+            status, resp_headers, body = self._get_once(path, headers)
+            location = resp_headers.get("location") if resp_headers else None
+            if status not in (301, 302, 303, 307, 308) or not location:
+                return status, resp_headers, body
+            lu = urlparse(location)
+            if lu.hostname and lu.hostname != self.host:
+                return status, resp_headers, body
+            path = lu.path or "/"
+            if lu.query:
+                path += "?" + lu.query
+        return status, resp_headers, body
+
+    def _get_once(self, path: str, headers: dict):
+        for attempt in range(2):
+            try:
+                if self.conn is None:
+                    self._open()
+                self.conn.request("GET", path, headers=headers)
+                res = self.conn.getresponse()
+                body = res.read()
+                out = (res.status, res.headers, body)
+                if res.will_close:
+                    self.close()
+                return out
+            except Exception:
+                self.close()
+                if attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")
+
+
+SYND_CLIENT = KeepAliveHTTPS(CDN_HOST, SYND_TIMEOUT)
+PAGE_CLIENT = KeepAliveHTTPS("x.com", PAGE_TIMEOUT)
+MEDIA_CLIENT = KeepAliveHTTPS("pbs.twimg.com", 60)
+VIDEO_CLIENT = KeepAliveHTTPS("video.twimg.com", 60)
+
+MEDIA_ENABLED = False
+MEDIA_ACCURACY = 1
+MEDIA_SESSION_DIR = None
+MEDIA_VARIANT = "small"
+MEDIA_MAX_FILES = 20
+MEDIA_MAX_VIDEOS = 4
+MEDIA_MAX_BYTES = 20 * 1024 * 1024
+VIDEO_MAX_BYTES = 20 * 1024 * 1024
+VIDEO_MAX_SECONDS = 600
+VERSION = "1.00.0"
+
+
+class Syndication:
+    def fetch(self, post_id: str):
+        """Return the tweet JSON dict, {'__status': ...} for HTTP errors,
+        or None for transport/parse failures."""
+        path = f"/tweet-result?id={post_id}&lang=en&token=0"
+        try:
+            status, _headers, body = SYND_CLIENT.get(
+                path,
+                headers={"user-agent": USER_AGENT, "accept": "application/json"},
+            )
+        except Exception:
+            return None
+        if status != 200:
+            return {"__status": status}
+        text = body.decode("utf-8", "replace")
+        if len(text) <= 2:
+            return {"__status": "empty"}
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("id_str"), str)
+            or not data["id_str"].isdigit()
+        ):
+            return None
+        return data
+
+
+SYND = Syndication()
+
+
+def fetch_page(post_id: str, author: str) -> str:
+    """Fetch the unauthenticated x.com status page HTML, or '' on failure."""
+    path = f"/{author}/status/{post_id}"
+    try:
+        status, headers, body = PAGE_CLIENT.get(
+            path,
+            headers={
+                "user-agent": USER_AGENT,
+                "accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                "accept-language": "en",
+            },
+        )
+    except Exception:
+        return ""
+    if status != 200:
+        return ""
+    ct = (headers.get("content-type") or "").lower()
+    if ct and "html" not in ct:
+        return ""
+    return body.decode("utf-8", "replace")
+
+
+# --- payload shaping ---------------------------------------------------------
+
+
+def links_of(j) -> list:
+    out = []
+    entities = (j or {}).get("entities") or {}
+    for e in list(entities.get("urls") or []) + list(entities.get("media") or []):
+        if not isinstance(e, dict):
+            continue
+        expanded = e.get("expanded_url") or e.get("media_url_https")
+        if e.get("url") and expanded:
+            out.append({"tco": e["url"], "url": expanded})
+    return out
+
+
+def media_of(j) -> list:
+    """Photo/video descriptors from a syndication payload.
+
+    Only fixed X media hosts are accepted. Video descriptors keep MP4
+    variants only; HLS is deliberately excluded.
+    """
+    out = []
+    for m in (j or {}).get("mediaDetails") or []:
+        if not isinstance(m, dict):
+            continue
+        kind = m.get("type")
+        info = m.get("original_info") or {}
+        if kind == "photo":
+            url = m.get("media_url_https")
+            if url and urlparse(url).hostname == "pbs.twimg.com":
+                out.append({"type": "photo", "url": url,
+                            "width": info.get("width"), "height": info.get("height")})
+        elif kind in ("video", "animated_gif"):
+            vi = m.get("video_info") or {}
+            variants = []
+            for v in vi.get("variants") or []:
+                if not isinstance(v, dict) or v.get("content_type") != "video/mp4":
+                    continue
+                url = v.get("url") or ""
+                u = urlparse(url)
+                if u.scheme != "https" or u.hostname != "video.twimg.com":
+                    continue
+                dims = re.search(r"/(\d+)x(\d+)/", u.path)
+                variants.append({
+                    "url": url,
+                    "bitrate": v.get("bitrate") or 0,
+                    "width": int(dims.group(1)) if dims else None,
+                    "height": int(dims.group(2)) if dims else None,
+                })
+            if variants:
+                out.append({
+                    "type": "video" if kind == "video" else "gif",
+                    "width": info.get("width"), "height": info.get("height"),
+                    "duration_millis": vi.get("duration_millis"),
+                    "variants": variants,
+                    "poster_url": m.get("media_url_https"),
+                })
+    return out
+
+
+# Backwards-compatible name for internal callers/tests.
+def photos_of(j) -> list:
+    return [m for m in media_of(j) if m["type"] == "photo"]
+
+def expand_links(text: str, links: list) -> str:
+    out = text
+    for link in sorted(links, key=lambda l: -len(l["tco"])):
+        if link["tco"] in out:
+            out = out.replace(link["tco"], link["url"])
+    return out
+
+
+def to_tweet(j) -> dict:
+    quoted = (j or {}).get("quoted_tweet") or {}
+    quotes = []
+    if quoted.get("id_str"):
+        quotes.append(
+            {
+                "id": str(quoted["id_str"]),
+                "author": (quoted.get("user") or {}).get("screen_name") or "?",
+                "favorite_count": quoted.get("favorite_count")
+                if isinstance(quoted.get("favorite_count"), int)
+                else None,
+                "text": quoted.get("text") or "",
+                "links": links_of(quoted),
+                "media": media_of(quoted),
+            }
+        )
+    article = (j or {}).get("article") or {}
+    return {
+        "id": j["id_str"],
+        "author": (j.get("user") or {}).get("screen_name") or "?",
+        "created_at": j.get("created_at"),
+        "favorite_count": j.get("favorite_count")
+        if isinstance(j.get("favorite_count"), int)
+        else None,
+        "text": j.get("text") or "",
+        "is_note": "note_tweet" in j,
+        "is_article": bool(article),
+        "article_title": article.get("title"),
+        "article_preview": article.get("preview_text"),
+        "full_text": None,
+        "parent": j.get("in_reply_to_status_id_str") or None,
+        "quotes": quotes,
+        "links": links_of(j),
+        "media": media_of(j),
+    }
+
+
+def candidates_in(html: str, known: set, min_id: str) -> list:
+    primary = REST_ID_RE.findall(html) + CONVERSATION_RE.findall(html)
+    found = list(dict.fromkeys(primary))
+    if found:
+        return sorted(
+            (c for c in found if id_cmp_key(c) > id_cmp_key(min_id) and c not in known),
+            key=id_cmp_key,
+        )
+    return sorted(
+        (
+            c
+            for c in dict.fromkeys(FALLBACK_ID_RE.findall(html))
+            if id_cmp_key(c) > id_cmp_key(min_id) and c not in known
+        ),
+        key=id_cmp_key,
+    )
+
+
+# --- note full text ----------------------------------------------------------
+
+_norm_re = re.compile(r"\s+")
+
+
+def norm(s: str) -> str:
+    return _norm_re.sub(" ", s).strip()
+
+
+def json_str(raw: str):
+    try:
+        v = json.loads(f'"{raw}"')
+        return v if isinstance(v, str) else None
+    except Exception:
+        return None
+
+
+def decode_json_strings(html: str) -> list:
+    unescaped = html.replace('\\"', '"').replace("\\\\", "\\")
+    out = []
+    for m in TEXT_RE.finditer(unescaped):
+        v = json_str(m.group(1))
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def note_key(text: str) -> str:
+    normalized = norm(text)
+    normalized = re.sub(r"\s*https?://t\.co/\w+\s*$", "", normalized, flags=re.I)
+    normalized = re.sub(r"…\s*$", "", normalized).strip()
+    return normalized[:120]
+
+
+def note_full_text(html: str, truncated: str):
+    texts = [t for t in decode_json_strings(html) if len(t) > len(truncated) + 20]
+    if not texts:
+        return None
+    key = note_key(truncated)
+    if not key:
+        return None
+    starts = [t for t in texts if norm(t).startswith(key)]
+    if not starts:
+        return None
+    return max(starts, key=len)
+
+
+def links_from_html(html: str) -> list:
+    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    out, seen = [], set()
+    for m in EXPANDED_RE.finditer(un):
+        url = json_str(m.group(1))
+        tco = json_str(m.group(2))
+        if url is None or tco is None or not tco.startswith("https://t.co/"):
+            continue
+        if tco in seen:
+            continue
+        seen.add(tco)
+        out.append({"tco": tco, "url": url})
+    return out
+
+
+# --- article full text (addition in this port, not in the original) -----------
+# Article posts carry only a title and preview in the syndication payload.
+# The page HTML embeds the article as Draft.js style content_state blocks,
+# so the body can be rebuilt exactly, block by block, in order.
+
+
+def _extract_json_array(text: str, start: int):
+    """Return the JSON array starting at text[start] == '[', bracket matched
+    with string awareness, or None."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[start : i + 1])
+                except Exception:
+                    return None
+    return None
+
+
+def article_code_blocks(page_html: str) -> list:
+    """Code blocks in an article render as x-article-code divs in the page
+    HTML, outside content_state. Extract their plain text in order."""
+    un = page_html.replace('\\"', '"').replace("\\\\", "\\")
+    codes = []
+    for m in re.finditer(r'class="x-article-code group', un):
+        pre_start = un.find("<pre", m.start())
+        if pre_start < 0:
+            continue
+        pre_end = un.find("</pre>", pre_start)
+        if pre_end < 0:
+            continue
+        text = htmlmod.unescape(re.sub(r"<[^>]+>", "", un[pre_start:pre_end])).strip()
+        if text and text not in codes:
+            codes.append(text)
+    return codes
+
+
+def article_full_text(html: str, title, preview):
+    un = html.replace('\\"', '"').replace("\\\\", "\\")
+    idx = un.find('"content_state"')
+    if idx < 0:
+        return None
+    bidx = un.find('"blocks":', idx)
+    if bidx < 0:
+        return None
+    start = un.find("[", bidx)
+    if start < 0:
+        return None
+    blocks = _extract_json_array(un, start)
+    if not blocks:
+        return None
+    parts = []  # ("text", str) or ("atomic", None) placeholders, in order
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type") or "unstyled"
+        text = b.get("text") or ""
+        if btype == "atomic":
+            parts.append(("atomic", None))
+            continue
+        if not text.strip():
+            continue
+        parts.append(("text", f"## {text}" if btype.startswith("header") else text))
+    texts = [v for kind, v in parts if kind == "text"]
+    if not texts:
+        return None
+    if preview:
+        plain = re.sub(r"^## ", "", "\n\n".join(texts), flags=re.M)
+        if not norm(plain).startswith(norm(preview)[:40]):
+            return None
+    # Splice code blocks in. With exactly one, it belongs at the last
+    # atomic block (the usual "paste this prompt" position). With several,
+    # append them at the end in order rather than guess positions.
+    codes = article_code_blocks(html)
+    atomic_at = [i for i, (kind, _) in enumerate(parts) if kind == "atomic"]
+    if len(codes) == 1 and atomic_at:
+        parts[atomic_at[-1]] = ("text", f"```\n{codes[0]}\n```")
+    elif codes:
+        for code in codes:
+            parts.append(("text", f"```\n{code}\n```"))
+    body = "\n\n".join(v for kind, v in parts if kind == "text")
+    if title and norm(title) not in norm(body):
+        body = f"# {title}\n\n{body}"
+    return body
+
+
+# --- thread assembly ---------------------------------------------------------
+
+
+class Thread:
+    def __init__(self, start_id: str):
+        self.start_id = start_id
+        self.posts = []
+        self.ancestors = []
+        self.replies = []
+        self.quoted = []
+        self.excluded = 0
+        self.start_page_ok = True
+        self.uncompleted_longform = 0
+        self.media_notes = []
+
+
+def adopt(t: Thread, post: dict, known: set) -> bool:
+    if post["author"] == t.posts[0]["author"]:
+        if post["parent"] and any(p["id"] == post["parent"] for p in t.posts):
+            t.posts.append(post)
+            known.add(post["id"])
+            return True
+    elif post["parent"] and post["parent"] in known:
+        t.replies.append(post)
+        known.add(post["id"])
+        return False
+    t.excluded += 1
+    known.add(post["id"])
+    return False
+
+
+def probe(t: Thread, ids: list, known: set) -> int:
+    added = 0
+    for post_id in ids:
+        j = SYND.fetch(post_id)
+        if not j or "__status" in j:
+            t.excluded += 1
+            known.add(post_id)
+            continue
+        if adopt(t, to_tweet(j), known):
+            added += 1
+    return added
+
+
+def build(start_id: str) -> Thread:
+    t0 = time.time()
+    t = Thread(start_id)
+    known = set()
+    pages = {}
+
+    def load_page(post_id: str, author: str) -> str:
+        key = f"{author}/{post_id}"
+        if key in pages:
+            return pages[key]
+        html = fetch_page(post_id, author)
+        if html:
+            pages[key] = html
+        return html
+
+    # Feature 1, up: walk to the root.
+    cur = start_id
+    while cur and cur not in known and len(t.posts) < 500:
+        known.add(cur)
+        j = SYND.fetch(cur)
+        if not j or "__status" in j:
+            t.excluded += 1
+            break
+        t.posts.append(to_tweet(j))
+        cur = t.posts[-1]["parent"]
+    if not t.posts:
+        raise LookupError("start post unavailable")
+    t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
+    dlog(f"up-walk: start={start_id} posts={len(t.posts)} root={t.posts[0]['id']}")
+
+    # Split other authors on the start path out of the body.
+    root_author = t.posts[0]["author"]
+    t.ancestors = [p for p in t.posts if p["author"] != root_author]
+    if t.ancestors:
+        t.posts = [p for p in t.posts if p["author"] == root_author]
+
+    # The start page is fetched once here and reused below (down-walk seed,
+    # reply enumeration and note completion all read from the same cache).
+    start_post = next((p for p in t.posts if p["id"] == start_id), None) or next(
+        (p for p in t.ancestors if p["id"] == start_id), None
+    )
+    start_html = ""
+    if start_post:
+        start_html = load_page(start_id, start_post["author"])
+    t.start_page_ok = bool(start_html)
+
+    # Feature 1, down: extend the author's self-chain to its end.
+    for hop in range(MAX_HOPS):
+        if not t.posts:
+            break
+        newest = max(t.posts, key=lambda p: id_cmp_key(p["id"]))["id"]
+        cands = []
+        for attempt in range(PAGE_ATTEMPTS):
+            html = load_page(newest, t.posts[0]["author"])
+            cands = candidates_in(html, known, newest)
+            if cands:
+                break
+            dlog(f"thin page for {newest} len={len(html)} attempt={attempt}")
+            time.sleep(1.5 * (attempt + 1))
+        if not cands:
+            break
+        added = probe(t, cands, known)
+        dlog(f"hop{hop}: cands={len(cands)} added={added}")
+        if not added:
+            break
+    dlog(f"down-walk: posts={len(t.posts)} replies={len(t.replies)} excluded={t.excluded}")
+
+    # Feature 2: replies visible on the start page.
+    if start_html:
+        extra = candidates_in(start_html, known, "0")
+        if extra:
+            probe(t, extra, known)
+
+    # Feature 4: complete note tweets from their pages. Article posts take
+    # the parallel path added in this port (title and preview only arrive
+    # via syndication, the body lives in the page's content_state blocks).
+    for p in t.posts:
+        if p["is_article"]:
+            page_html = load_page(p["id"], p["author"])
+            full = article_full_text(page_html, p["article_title"], p["article_preview"])
+            if full:
+                p["full_text"] = full
+                dlog(f"article completed: {p['id']} -> {len(full)} chars")
+            else:
+                t.uncompleted_longform += 1
+            continue
+        if not p["is_note"]:
+            continue
+        page_html = load_page(p["id"], p["author"])
+        full = note_full_text(page_html, p["text"])
+        if full and len(full) > len(p["text"]):
+            p["full_text"] = full
+            seen = {l["tco"] for l in p["links"]}
+            for link in links_from_html(page_html):
+                if link["tco"] not in seen:
+                    p["links"].append(link)
+            dlog(f"note completed: {p['id']} {len(p['text'])} -> {len(full)}")
+        else:
+            t.uncompleted_longform += 1
+
+    t.posts.sort(key=lambda p: id_cmp_key(p["id"]))
+    t.replies.sort(key=lambda p: id_cmp_key(p["id"]))
+
+    # Feature 3: follow quotes until no new quote appears.
+    post_ids = {p["id"] for p in t.posts}
+    info = {}
+    for p in t.posts:
+        for q in p["quotes"]:
+            info[q["id"]] = {"q": q, "quote_of": p["id"]}
+    order = list(info.keys())
+    done = set()
+    i = 0
+    while i < len(order):
+        qid = order[i]
+        i += 1
+        if qid in done:
+            continue
+        done.add(qid)
+        j = SYND.fetch(qid)
+        if j and "__status" not in j:
+            entry = info.get(qid)
+            if entry:
+                entry["q"]["author"] = (j.get("user") or {}).get("screen_name") or entry["q"]["author"]
+                entry["q"]["text"] = j.get("text") or entry["q"]["text"]
+                entry["q"]["links"] = links_of(j)
+                entry["q"]["media"] = photos_of(j)
+                if isinstance(j.get("favorite_count"), int):
+                    entry["q"]["favorite_count"] = j["favorite_count"]
+            qt = j.get("quoted_tweet") or {}
+            if qt.get("id_str"):
+                nid = str(qt["id_str"])
+                if nid not in info:
+                    info[nid] = {
+                        "q": {
+                            "id": nid,
+                            "author": (qt.get("user") or {}).get("screen_name") or "?",
+                            "favorite_count": qt.get("favorite_count")
+                            if isinstance(qt.get("favorite_count"), int)
+                            else None,
+                            "text": qt.get("text") or "",
+                            "links": links_of(qt),
+                            "media": media_of(qt),
+                        },
+                        "quote_of": qid,
+                    }
+                    order.append(nid)
+    dlog(f"quoted walk: {len(info)} unique, {len(done)} refetched")
+    for qid in order:
+        if qid in post_ids or any(c["id"] == qid for c in t.quoted):
+            continue
+        entry = info.get(qid)
+        if entry:
+            t.quoted.append({**entry["q"], "quote_of": entry["quote_of"]})
+
+    dlog(f"build total: ms={int((time.time() - t0) * 1000)}")
+    return t
+
+
+# --- temporary media clipping (opt-in, --media) -----------------------------
+# Photos and video contact sheets live only in a private /tmp session.
+# The caller reads them, writes a text record, then runs --cleanup.
+# Downloaded MP4s and individual frames are deleted inside this process.
+
+def _media_session() -> str:
+    global MEDIA_SESSION_DIR
+    if MEDIA_SESSION_DIR is None:
+        MEDIA_SESSION_DIR = tempfile.mkdtemp(prefix="threadclipperx-")
+        os.chmod(MEDIA_SESSION_DIR, 0o700)
+    return MEDIA_SESSION_DIR
+
+
+def cleanup_session(path: str) -> bool:
+    """Delete one ThreadClipperX temp session and verify it is gone."""
+    real = os.path.realpath(path)
+    parent = os.path.realpath(tempfile.gettempdir())
+    if os.path.dirname(real) != parent or not os.path.basename(real).startswith("threadclipperx-"):
+        raise ValueError("not a ThreadClipperX temporary session")
+    shutil.rmtree(real, ignore_errors=True)
+    return not os.path.exists(real)
+
+
+def _fav_suffix(p: dict) -> str:
+    n = p.get("favorite_count")
+    return f" · fav {n}" if isinstance(n, int) else ""
+
+
+def _media_line(f: dict) -> str:
+    if f.get("type") == "photo":
+        dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
+        return f"[media] photo {dims} -> {f['path']} (temporary; discard after textification)".replace("  ", " ")
+    times = ",".join(f"{t:.1f}s" for t in f.get("frame_times") or [])
+    return (
+        f"[media] {f.get('type','video')} {f.get('duration_seconds')}s "
+        f"{f.get('width')}x{f.get('height')} -> contact sheet {f['path']} "
+        f"(frames: {times}; audio: {f.get('audio_status')}; "
+        "MP4 already discarded; discard sheet after textification)"
+    )
+
+
+def _choose_variant(m: dict, duration: float):
+    variants = sorted(m.get("variants") or [], key=lambda v: v.get("width") or 0)
+    usable = []
+    for v in variants:
+        est = (v.get("bitrate") or 0) * duration / 8
+        if est and est > VIDEO_MAX_BYTES:
+            continue
+        usable.append(v)
+    if not usable:
+        return None
+    target = {1: 1024, 2: 1280, 3: 1920}.get(MEDIA_ACCURACY, 1024)
+    for v in usable:
+        if (v.get("width") or 0) >= target:
+            return v
+    return usable[-1]
+
+
+def _contact_sheet(frame_paths, times, out_path, tile_width):
+    from PIL import Image, ImageDraw
+    images = []
+    for path in frame_paths:
+        im = Image.open(path).convert("RGB")
+        if im.width != tile_width:
+            im = im.resize((tile_width, max(1, round(im.height * tile_width / im.width))))
+        images.append(im)
+    cols = 3 if len(images) > 4 else max(1, len(images))
+    rows = math.ceil(len(images) / cols)
+    label_h = 24
+    cell_h = max(im.height for im in images) + label_h
+    sheet = Image.new("RGB", (cols * tile_width, rows * cell_h), "white")
+    draw = ImageDraw.Draw(sheet)
+    for i, (im, t) in enumerate(zip(images, times)):
+        x = (i % cols) * tile_width
+        y = (i // cols) * cell_h
+        sheet.paste(im, (x, y + label_h))
+        draw.text((x + 6, y + 5), f"{t:.1f}s", fill="black")
+    sheet.save(out_path, "JPEG", quality=82)
+
+
+def _clip_video(post_id: str, index: int, m: dict):
+    duration = (m.get("duration_millis") or 0) / 1000
+    if duration <= 0 or duration > VIDEO_MAX_SECONDS:
+        raise ValueError("video duration outside supported range")
+    variant = _choose_variant(m, duration)
+    if not variant:
+        raise ValueError("no MP4 variant within size cap")
+    u = urlparse(variant["url"])
+    req = u.path + (("?" + u.query) if u.query else "")
+    status, _h, body = VIDEO_CLIENT.get(
+        req, headers={"user-agent": USER_AGENT, "accept": "video/mp4,*/*"})
+    if status != 200 or not body or len(body) > VIDEO_MAX_BYTES:
+        raise ValueError("video download failed or oversize")
+    if len(body) < 12 or body[4:8] != b"ftyp":
+        raise ValueError("downloaded file is not MP4")
+    session = _media_session()
+    token = secrets.token_hex(4)
+    mp4 = os.path.join(session, f".{post_id}-{index}-{token}.mp4")
+    frames_dir = os.path.join(session, f".frames-{post_id}-{index}-{token}")
+    os.makedirs(frames_dir, exist_ok=True)
+    try:
+        with open(mp4, "wb") as fh:
+            fh.write(body)
+        max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
+        tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
+        count = max(1, min(max_frames, math.ceil(duration / 5)))
+        times = [duration * (i + 0.5) / count for i in range(count)]
+        frame_paths = []
+        for i, t in enumerate(times):
+            fp = os.path.join(frames_dir, f"{i:02d}.jpg")
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}",
+                   "-i", mp4, "-frames:v", "1", "-vf", f"scale={tile_width}:-2",
+                   "-q:v", "3", fp]
+            subprocess.run(cmd, check=True, timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                frame_paths.append(fp)
+            else:
+                times[i] = None
+        times = [t for t in times if t is not None]
+        if not frame_paths:
+            raise ValueError("no frames could be extracted")
+        sheet = os.path.join(session, f"{post_id}-{index}-contact-sheet.jpg")
+        _contact_sheet(frame_paths, times, sheet, tile_width)
+        return {
+            "type": m["type"], "width": variant.get("width"),
+            "height": variant.get("height"),
+            "duration_seconds": round(duration, 1),
+            "path": sheet, "frame_times": [round(t, 1) for t in times],
+            "audio_status": "untranscribed (no caption track in payload; burned-in subtitles may be read from frames)",
+            "accuracy": MEDIA_ACCURACY, "temporary": True,
+        }
+    finally:
+        try:
+            os.remove(mp4)
+        except OSError:
+            pass
+        shutil.rmtree(frames_dir, ignore_errors=True)
+
+
+def fetch_media(posts) -> list:
+    """Clip photos/videos into one private temporary session.
+
+    Sets p["media_files"]. The MP4 and individual frames never survive
+    this function; photos/contact sheets survive only until --cleanup.
+    """
+    notes, failed, count, videos, capped = [], 0, 0, 0, False
+    for p in posts:
+        files = []
+        for i, m in enumerate(p.get("media") or []):
+            if count >= MEDIA_MAX_FILES:
+                capped = True
+                break
+            try:
+                if m["type"] == "photo":
+                    u = urlparse(m["url"])
+                    if u.hostname != "pbs.twimg.com":
+                        raise ValueError("unexpected photo host")
+                    status, _h, body = MEDIA_CLIENT.get(
+                        u.path + f"?name={MEDIA_VARIANT}",
+                        headers={"user-agent": USER_AGENT, "accept": "image/*,*/*"})
+                    if status != 200 or not body or len(body) > MEDIA_MAX_BYTES:
+                        raise ValueError("photo download failed or oversize")
+                    ext = os.path.splitext(u.path)[1].lower()
+                    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                        ext = ".jpg"
+                    path = os.path.join(_media_session(), f"{p['id']}-{i+1}-photo{ext}")
+                    with open(path, "wb") as fh:
+                        fh.write(body)
+                    files.append({"type": "photo", "width": m.get("width"),
+                                  "height": m.get("height"), "path": path,
+                                  "temporary": True})
+                else:
+                    if videos >= MEDIA_MAX_VIDEOS:
+                        capped = True
+                        continue
+                    files.append(_clip_video(p["id"], i + 1, m))
+                    videos += 1
+                count += 1
+            except Exception as e:
+                failed += 1
+                notes.append(f"media clip failed for post {p['id']}: {e}")
+        if files:
+            p["media_files"] = files
+    if capped:
+        notes.append("media clipping stopped at the run cap; later media was not fetched.")
+    if MEDIA_SESSION_DIR:
+        notes.append(
+            f"temporary media session: {MEDIA_SESSION_DIR} — read it, write the "
+            f"text record, then run: threadclipperx.py --cleanup {MEDIA_SESSION_DIR}")
+    return notes
+
+
+# --- rendering ---------------------------------------------------------------
+
+
+def post_text(p: dict) -> str:
+    return expand_links(p.get("full_text") or p["text"], p["links"])
+
+
+def render(t: Thread) -> str:
+    head = (
+        f"[x-thread] @{t.posts[0]['author']} / {len(t.posts)} posts / "
+        f"root={t.posts[0]['id']} / start={t.start_id}"
+    )
+    lines = [head]
+    for i, p in enumerate(t.posts):
+        lines += ["", f"{i + 1}. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}", post_text(p)]
+        for f in p.get("media_files") or []:
+            lines.append(_media_line(f))
+    if t.quoted:
+        lines += ["", f"[x-thread] quoted by the thread ({len(t.quoted)}):"]
+        for q in t.quoted:
+            lines.append(f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}{_fav_suffix(q)}")
+            lines.append(f"  {expand_links(q['text'], q['links']).replace(chr(10), ' ')}")
+            for f in q.get("media_files") or []:
+                lines.append(f"  {_media_line(f)}")
+    if t.ancestors:
+        lines += [
+            "",
+            f"[x-thread] start path between the start post and the root, "
+            f"by other authors ({len(t.ancestors)}):",
+        ]
+        for p in t.ancestors:
+            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'}{_fav_suffix(p)} → {p['parent'] or '-'}")
+            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
+            for f in p.get("media_files") or []:
+                lines.append(f"  {_media_line(f)}")
+    if t.replies:
+        lines += ["", f"[x-thread] replies by others ({len(t.replies)}):"]
+        for p in t.replies:
+            lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent']}")
+            lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
+    notes = []
+    if not t.start_page_ok:
+        notes.append(
+            "the start post's page could not be fetched, so the continuation, "
+            "the replies and long-form completion may be missing. The posts "
+            "above come from syndication and are complete as far as they go."
+        )
+    if t.uncompleted_longform:
+        notes.append(
+            f"{t.uncompleted_longform} long-form post(s) could not be completed "
+            "from their pages, so their text may be truncated."
+        )
+    if t.replies:
+        notes.append(
+            "the reply list shows only what the public page exposes without a "
+            "login, so its count is a floor, not a total."
+        )
+    notes += t.media_notes
+    if notes:
+        lines += ["", "[x-thread] notes:"]
+        lines += [f"- {n}" for n in notes]
+    return "\n".join(lines)
+
+
+def to_json(t: Thread) -> dict:
+    def shape(p, full=False, fav=True):
+        d = {
+            "id": p["id"],
+            "author": p["author"],
+            "created_at": p.get("created_at"),
+            "text": post_text(p),
+            "is_note": p["is_note"],
+            "is_article": p.get("is_article", False),
+            "article_title": p.get("article_title"),
+            "note_completed": bool(p.get("full_text")),
+            "parent": p["parent"],
+            "url": f"https://x.com/{p['author']}/status/{p['id']}",
+        }
+        if fav and isinstance(p.get("favorite_count"), int):
+            d["favorite_count"] = p["favorite_count"]
+        if p.get("media_files"):
+            d["media"] = p["media_files"]
+        return d
+
+    def _shape_quoted(q):
+        d = {
+            "id": q["id"],
+            "author": q["author"],
+            "text": expand_links(q["text"], q["links"]),
+            "quote_of": q["quote_of"],
+            "url": f"https://x.com/{q['author']}/status/{q['id']}",
+        }
+        if isinstance(q.get("favorite_count"), int):
+            d["favorite_count"] = q["favorite_count"]
+        if q.get("media_files"):
+            d["media"] = q["media_files"]
+        return d
+
+    chain_ok = all(
+        i == 0 or any(q["id"] == p["parent"] for q in t.posts)
+        for i, p in enumerate(t.posts)
+    )
+    return {
+        "start_id": t.start_id,
+        "root_id": t.posts[0]["id"] if t.posts else None,
+        "author": t.posts[0]["author"] if t.posts else None,
+        "posts": [shape(p) for p in t.posts],
+        "ancestors": [shape(p) for p in t.ancestors],
+        "replies": [shape(p, fav=False) for p in t.replies],
+        "quoted": [_shape_quoted(q) for q in t.quoted],
+        "excluded": t.excluded,
+        "diagnostics": {
+            "chain_ok": chain_ok,
+            "start_included": any(
+                p["id"] == t.start_id for p in t.posts + t.ancestors + t.replies
+            ),
+            "notes_completed": sum(1 for p in t.posts if p.get("full_text")),
+            "tco_remaining": len(re.findall(r"https://t\.co/\w+", render(t))),
+            "start_page_ok": t.start_page_ok,
+            "uncompleted_longform": t.uncompleted_longform,
+            "media_session": MEDIA_SESSION_DIR,
+            "media_cleanup_required": bool(MEDIA_SESSION_DIR),
+        },
+    }
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Fetch an X post/thread without a browser.")
+    ap.add_argument("target", nargs="?", help="status URL (x/twitter/fxtwitter/vxtwitter/oembed) or bare post ID")
+    ap.add_argument("--json", action="store_true", help="emit structured JSON instead of the text digest")
+    ap.add_argument(
+        "--mode",
+        choices=["thread", "post"],
+        default="thread",
+        help="thread builds the whole author thread (default). post reads only the one post via syndication, with no page fetch.",
+    )
+    ap.add_argument(
+        "--media",
+        action="store_true",
+        help="clip photos and videos into a private temporary session; videos become timestamped contact sheets and MP4s are discarded immediately.",
+    )
+    ap.add_argument("--media-accuracy", type=int, choices=[1, 2, 3], default=1,
+                    help="1=standard, 2=denser/larger, 3=maximum frame density/resolution")
+    ap.add_argument("--cleanup", metavar="SESSION_DIR",
+                    help="delete a ThreadClipperX temporary media session and verify removal")
+    ap.add_argument("--version", action="version", version=f"ThreadClipperX {VERSION}")
+    args = ap.parse_args(argv)
+
+    global MEDIA_ENABLED, MEDIA_ACCURACY
+    if args.cleanup:
+        try:
+            ok = cleanup_session(args.cleanup)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"[threadclipperx] temporary media discarded: {args.cleanup} (verified={str(ok).lower()})")
+        return 0 if ok else 4
+    if not args.target:
+        ap.error("target is required unless --cleanup is used")
+    if args.media:
+        MEDIA_ENABLED = True
+        MEDIA_ACCURACY = args.media_accuracy
+
+    target = status_target(args.target)
+    if target is None:
+        print(f"error: not an X status URL or post ID: {args.target}", file=sys.stderr)
+        return 2
+    _author_hint, start_id = target
+
+    if args.mode == "post":
+        j = SYND.fetch(start_id)
+        if not j or "__status" in j:
+            print(f"error: post {start_id} unavailable via syndication", file=sys.stderr)
+            return 3
+        p = to_tweet(j)
+        media_notes = []
+        if MEDIA_ENABLED:
+            media_notes = fetch_media([p])
+        if args.json:
+            pd = {
+                "id": p["id"], "author": p["author"], "created_at": p["created_at"],
+                "text": post_text(p), "is_note": p["is_note"],
+                "is_article": p["is_article"], "article_title": p["article_title"],
+                "parent": p["parent"],
+                "url": f"https://x.com/{p['author']}/status/{p['id']}",
+            }
+            if isinstance(p.get("favorite_count"), int):
+                pd["favorite_count"] = p["favorite_count"]
+            if p.get("media_files"):
+                pd["media"] = p["media_files"]
+            print(json.dumps({"posts": [pd], "diagnostics": {"media_session": MEDIA_SESSION_DIR, "media_cleanup_required": bool(MEDIA_SESSION_DIR)}}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[x-thread] @{p['author']} / 1 post / start={start_id}")
+            print(f"\n1. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}")
+            print(post_text(p))
+            for f in p.get("media_files") or []:
+                print(_media_line(f))
+            if p["is_note"] or p["is_article"]:
+                print("\n[x-thread] long-form post: text may be truncated in post mode. Use --mode thread for the full text.")
+            if media_notes:
+                print("\n[x-thread] notes:")
+                for n in media_notes:
+                    print(f"- {n}")
+        return 0
+
+    try:
+        t = build(start_id)
+    except LookupError:
+        print(f"error: start post {start_id} unavailable via syndication", file=sys.stderr)
+        return 3
+
+    if MEDIA_ENABLED:
+        t.media_notes = fetch_media(list(t.posts) + list(t.ancestors) + list(t.quoted))
+
+    if args.json:
+        print(json.dumps(to_json(t), ensure_ascii=False, indent=2))
+    else:
+        digest = render(t)
+        print(digest)
+        if os.environ.get("X_THREAD_DEBUG") == "1":
+            path = os.environ.get("X_THREAD_RENDER", "/tmp/x-thread-render.txt")
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n########## start={start_id} ##########\n{digest}\n")
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

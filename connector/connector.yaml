@@ -1,0 +1,6 @@
+id: "custom.x_thread"
+title: "ThreadClipperX (X Thread, no browser)"
+description: "Read an X post/thread and temporarily clip photos/videos to text records over plain HTTPS, without browser, login, retained media, or direct-network mode."
+include_in_prompt: false
+require_auth: false
+aliases: ["ThreadClipperX", "x-thread", "X post fetcher", "Twitter thread fetcher"]

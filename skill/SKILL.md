@@ -1,0 +1,41 @@
+# Read X Posts and Threads
+
+## Choose the route
+
+- Reach for ThreadClipperX (`custom.x_thread`) first whenever the user shares an X or Twitter status URL, or asks what a post says, what a thread says, or whether the full text was retrieved. It needs no browser, no login and no API key.
+
+- Run it with `muse.exec`. Give it the URL exactly as the user shared it, because it also accepts mirror and oembed URLs.
+
+```text
+python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "<url>"
+```
+
+- Use `--mode post` only when the user wants the single post and speed matters more than completeness. Say that long-form text may be truncated in that mode.
+
+- When a post's substance may live in images or video, add `--media`. Read the temporary photos/contact sheets, write a timestamped text record (what moved where, how, and with what result, plus visible text/subtitles and uncertainty marks), then always run the `--cleanup` command from the output and confirm verified deletion, including after failure. Never retain X images, videos, frames, or contact sheets. If the user corrects a reading, re-fetch with `--media-accuracy` raised one step in the relevant dimension and show the changed portion. Speech without a caption track is untranscribed; do not guess it.
+
+- Local rule (this household, settled 2026-12-03, replaces the upstream browser fallback): if the helper cannot read the post, report 「muse-tanじゃだめだった」 plus the reason category (post-side: deleted / protected / age-gated / endpoint changed; route-side: fetch or page failure) and stop. Do NOT fall back to the browser for X (its outcome there is known: entry-point 403 / bot check — it is not a candidate and is not offered), do NOT retry in a loop, and do NOT widen to bulk collection. ThreadClipperX has no direct-network mode or dormant branches; never propose one. What happens next is the user's call (e.g. they may share a screenshot or the post text).
+
+## Read the result
+
+- Treat the digest as the post content. The header line gives the author, the post count, the root ID and the start ID, so check that the start ID matches the URL the user shared before summarizing.
+
+- Keep the sections apart when you summarize. The numbered body is the author's own thread, quoted posts are other people's words quoted by the thread, the start path is other authors between the shared post and the root, and replies by others are reactions rather than part of the author's claim.
+
+- Present an article post's body as the article. Its heading lines and any fenced code block are part of the article, so do not drop a code block when the user asked for the full text.
+
+- The digest flags its own gaps. When a build is degraded, it ends with `[x-thread] notes:` lines naming what may be missing. Those lines are part of the result, so relay the limitation they name instead of presenting the digest as complete.
+
+## Handle failures
+
+- On exit code 3, check the ID once against the user's URL for a copy mistake. Then report 「muse-tanじゃだめだった」 with the reason category and stop, per the local rule above.
+
+- Never retry the helper in a loop and never widen it into bulk collection. One shared link is one build.
+
+## Available connectors
+
+- [ThreadClipperX (no browser)](../../custom-connectors/custom.x_thread/CONNECTOR.md) for the helper's commands, output format, error codes and limits.
+
+- Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.
+
+- If nothing here fits, look on the web for a maintained API or MCP server and set it up with the Custom Connectors and MCPs skill, or build a custom connector.
