@@ -51,3 +51,14 @@ Direct-network would require flipping the global Direct network protocols > "oth
 - v1.02.3 (2026-12-18): Grok re-review wording fixes — captions-only entries state why the sheet was skipped (dependency/run cap/failure), run-cap note no longer claims later media was not fetched, cleanup deletion failures report as a plain error, exactly-400-cue captions are not marked truncated.
 - v1.02.4 (2026-12-18): fix run-cap reason wording copy-paste error and move WordingTest before unittest.main() (Grok final check).
 - v1.02.5 (2026-12-18): Carbon final-audit fixes — caption fetching now counts toward the media run cap, 400-cue truncation judged by an actual 401st cue, VTT rolling-merge limited to adjacent cues and NOTE-style body text kept, empty WebVTT is none not error, partial cues kept on oversize segment, https/language-subtag handling, reason wording de-duplicated, cleanup empty/uid guards, quoted caption indentation.
+
+
+## v1.03.0 (2026-12-18)
+
+- Optional `--asr-command` hook: for videos without an X caption
+  track, extract temporary 16 kHz mono audio and run the operator's
+  local speech-recognition command (WAV path as last argument or via
+  `{audio}`), printing its stdout as a labelled transcript. No model
+  bundled; audio deleted afterwards; command never taken from post
+  content. Prompted by an early user's Muse attaching a Japanese ASR
+  model (Haas-ja) to its copy.

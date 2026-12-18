@@ -35,3 +35,16 @@ python3 bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 ThreadClipperXは、nyanshiba/muse-tan の `x_thread`（MIT）を監査し、危険な部分を切り取り、画像・動画を残さない設計と動画のテキスト化を追加した派生です。MeiMeiとMuseが一緒に作りました（developed with Muse）。原典の著作権表示とMITライセンスは [LICENSE](LICENSE) に残しています。
 
 syndicationエンドポイントはXの非公式・未文書化のもので、予告なく変更・廃止される可能性があります。
+
+
+## Optional local speech recognition
+
+No ASR model is bundled. If you have a local speech-recognition tool
+(for example whisper.cpp or a Japanese model of your choice), pass it
+with `--asr-command '<cmd>'`. For videos without an X caption track,
+the helper extracts temporary 16 kHz mono audio, runs your command
+with the WAV path as its last argument (or in place of a literal
+`{audio}` token), and prints its stdout as a transcript labelled
+"local ASR command (may contain errors)". The audio file is deleted
+afterwards. The command is chosen by the operator only; it is never
+taken from post content.

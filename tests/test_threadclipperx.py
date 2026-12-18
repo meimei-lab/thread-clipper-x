@@ -77,6 +77,18 @@ class CarbonFinalTest(unittest.TestCase):
             tcx.cleanup_session("")
 
 
+class AsrHookTest(unittest.TestCase):
+    def test_transcript_line(self):
+        line = tcx._media_line({"type": "video", "duration_seconds": 10, "width": 640, "height": 360,
+                                "path": "/tmp/x.jpg", "frame_times": [1.0], "audio_status": "local ASR transcript below",
+                                "transcript": {"status": "ok", "text": "hello world"}})
+        self.assertIn("[transcript] local ASR command (may contain errors)", line)
+        self.assertIn("hello world", line)
+
+    def test_asr_command_unset_by_default(self):
+        self.assertIsNone(tcx.ASR_COMMAND)
+
+
 if __name__ == "__main__":
     unittest.main()
 

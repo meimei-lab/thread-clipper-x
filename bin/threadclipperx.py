@@ -40,6 +40,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import signal
 import shutil
 import subprocess
@@ -233,6 +234,7 @@ MEDIA_ENABLED = False
 MEDIA_ACCURACY = 1
 MEDIA_SESSION_DIR = None
 MEDIA_VARIANT = "small"
+ASR_COMMAND = None
 MEDIA_MAX_FILES = 20
 MEDIA_MAX_VIDEOS = 4
 MEDIA_MAX_BYTES = 20 * 1024 * 1024
@@ -240,7 +242,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.5"
+VERSION = "1.03.0"
 
 
 class Syndication:
@@ -1118,6 +1120,11 @@ def _media_line(f: dict) -> str:
         if cap.get("truncated"):
             lines.append("[captions truncated at the safety cap]")
         return "\n".join(lines)
+    tr = f.get("transcript")
+    if tr and tr.get("status") == "ok":
+        return line + "\n[transcript] local ASR command (may contain errors)\n" + tr.get("text", "")
+    if tr and tr.get("status") == "error":
+        return line + "\n[transcript] local ASR command failed; audio untranscribed"
     return line
 
 
@@ -1162,6 +1169,43 @@ def _contact_sheet(frame_paths, times, out_path, tile_width):
     sheet.save(out_path, "JPEG", quality=82)
 
 
+def _run_asr(mp4: str, session: str):
+    """Run the user-supplied local ASR command on extracted audio.
+
+    The command is chosen by the operator via --asr-command, never from
+    post content. It receives the WAV path as its last argument, or in
+    place of a literal {audio} token, and prints the transcript to
+    stdout. No model is bundled; audio is deleted afterwards.
+    """
+    wav = os.path.join(session, f".asr-{secrets.token_hex(4)}.wav")
+    try:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mp4,
+                        "-vn", "-ac", "1", "-ar", "16000", wav],
+                       check=True, timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        argv = shlex.split(ASR_COMMAND)
+        if not argv:
+            return {"status": "error"}
+        if any("{audio}" in a for a in argv):
+            argv = [a.replace("{audio}", wav) for a in argv]
+        else:
+            argv = argv + [wav]
+        out = subprocess.run(argv, timeout=300, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True,
+                             encoding="utf-8", errors="replace")
+        text = (out.stdout or "").strip()[:200000]
+        if out.returncode != 0 or not text:
+            return {"status": "error"}
+        return {"status": "ok", "text": text}
+    except Exception:
+        return {"status": "error"}
+    finally:
+        try:
+            os.remove(wav)
+        except OSError:
+            pass
+
+
 def _clip_video(post_id: str, index: int, m: dict, captions=None):
     if captions is None:
         captions = fetch_captions(m) if m.get("type") == "video" else {"status": "none"}
@@ -1197,6 +1241,9 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
             duration = int(dm.group(1)) * 3600 + int(dm.group(2)) * 60 + float(dm.group(3))
             if duration <= 0 or duration > VIDEO_MAX_SECONDS:
                 raise ValueError("video duration outside supported range")
+        transcript = None
+        if ASR_COMMAND and m.get("type") == "video" and captions.get("status") != "ok":
+            transcript = _run_asr(mp4, session)
         max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
         tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
         step = {1: 5.0, 2: 2.0, 3: 1.0}.get(MEDIA_ACCURACY, 5.0)
@@ -1237,8 +1284,9 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
                 "duration_seconds": round(duration, 1),
                 "path": sheet, "frame_times": [round(t, 1) for t in chunk_times],
                 "sheet_index": si, "sheet_count": len(chunks),
-                "audio_status": ("X caption track below" if captions.get("status") == "ok" else "untranscribed (caption fetch failed; burned-in subtitles may be read from frames)" if captions.get("status") == "error" else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
+                "audio_status": ("X caption track below" if captions.get("status") == "ok" else "local ASR transcript below" if transcript and transcript.get("status") == "ok" else "untranscribed (caption fetch failed; burned-in subtitles may be read from frames)" if captions.get("status") == "error" else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
                 "captions": captions if si == 1 else None,
+                "transcript": transcript if si == 1 else None,
                 "accuracy": MEDIA_ACCURACY, "temporary": True,
             })
         return sheets
@@ -1481,10 +1529,11 @@ def to_json(t: Thread) -> dict:
 
 
 def main(argv=None) -> int:
-    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR
+    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR, ASR_COMMAND
     MEDIA_ENABLED = False
     MEDIA_ACCURACY = 1
     MEDIA_SESSION_DIR = None
+    ASR_COMMAND = None
     old_handlers = {}
     def _terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -1523,15 +1572,20 @@ def _main_impl(argv=None) -> int:
     )
     ap.add_argument("--media-accuracy", type=int, choices=[1, 2, 3], default=1,
                     help="1=standard, 2=denser/larger, 3=maximum frame density/resolution")
+    ap.add_argument("--asr-command", metavar="CMD", default=None,
+                    help="optional local speech-recognition command for videos without a caption track; "
+                         "receives a temporary WAV path as its last argument (or via {audio}) and prints the transcript. "
+                         "No model is bundled.")
     ap.add_argument("--cleanup", metavar="SESSION_DIR",
                     help="delete a ThreadClipperX temporary media session and verify removal")
     ap.add_argument("--version", action="version", version=f"ThreadClipperX {VERSION}")
     args = ap.parse_args(argv)
 
-    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR
+    global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR, ASR_COMMAND
     MEDIA_ENABLED = False
     MEDIA_ACCURACY = 1
     MEDIA_SESSION_DIR = None
+    ASR_COMMAND = args.asr_command
     gc_old_sessions()
     if args.cleanup:
         try:
