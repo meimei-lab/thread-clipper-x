@@ -2,7 +2,7 @@
 """ThreadClipperX: fetch an X post/thread and clip media to text records.
 
 Derived from nyanshiba/muse-tan x_thread (MIT), audited and cut down by
-MeiMei and Muse. The engine is plain HTTPS only:
+MeiMei, developed with Muse. The engine is plain HTTPS only:
 
   - cdn.syndication.twimg.com/tweet-result for post bodies (no auth)
   - x.com status pages (unauthenticated HTML) only as an ID index and as
@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.0"
+VERSION = "1.02.1"
 
 
 class Syndication:

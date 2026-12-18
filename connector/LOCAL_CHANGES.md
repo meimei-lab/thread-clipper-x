@@ -46,3 +46,4 @@ Direct-network would require flipping the global Direct network protocols > "oth
 - Carbon fourth-round fix: note candidate length measured after stripping trailing ellipsis/t.co on both sides, staged by mention handling, so truncated text no longer self-matches.
 
 - v1.02.0 (2026-12-18): HLS caption-track extraction (text only, auto-generated labelled, host/size/cue caps), offline tests, byline changed to MeiMei, failure wording neutralised, verification log post IDs withheld, README accuracy/role wording corrected, missing-dependency distinction, minimum 6 frames for short videos.
+- v1.02.1 (2026-12-18): copyright line is MeiMei only (orthodox form); co-creation credit moved to README/docstring.

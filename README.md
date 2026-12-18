@@ -32,6 +32,6 @@ python3 bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 
 ## 出自とライセンス
 
-ThreadClipperXは、nyanshiba/muse-tan の `x_thread`（MIT）を監査し、危険な部分を切り取り、画像・動画を残さない設計と動画のテキスト化を追加した派生です。原典の著作権表示とMITライセンスは [LICENSE](LICENSE) に残しています。
+ThreadClipperXは、nyanshiba/muse-tan の `x_thread`（MIT）を監査し、危険な部分を切り取り、画像・動画を残さない設計と動画のテキスト化を追加した派生です。MeiMeiとMuseが一緒に作りました（developed with Muse）。原典の著作権表示とMITライセンスは [LICENSE](LICENSE) に残しています。
 
 syndicationエンドポイントはXの非公式・未文書化のもので、予告なく変更・廃止される可能性があります。
