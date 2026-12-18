@@ -47,3 +47,4 @@ Direct-network would require flipping the global Direct network protocols > "oth
 
 - v1.02.0 (2026-12-18): HLS caption-track extraction (text only, auto-generated labelled, host/size/cue caps), offline tests, byline changed to MeiMei, failure wording neutralised, verification log post IDs withheld, README accuracy/role wording corrected, missing-dependency distinction, minimum 6 frames for short videos.
 - v1.02.1 (2026-12-18): copyright line is MeiMei only (orthodox form); co-creation credit moved to README/docstring.
+- v1.02.2 (2026-12-18): Grok review fixes — captions fetched first and returned even when frame extraction/dependencies fail, caption fetch failure distinguished from no track, 400-cue truncation reported, caption heading de-duplicated, minimum 6 frames from 1 second, cleanup requires the session marker and errors on missing sessions, CONNECTOR.md opening reordered for first-time readers and stale media paragraph rewritten, provenance naming unified.

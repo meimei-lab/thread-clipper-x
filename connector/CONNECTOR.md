@@ -1,8 +1,10 @@
 # ThreadClipperX (X Thread, no browser)
 
-- `custom.x_thread` reads public X (Twitter) posts through two unauthenticated HTTPS endpoints, the syndication tweet result and the public status page HTML. It needs no account, no API key and no browser.
+- ThreadClipperX reads public X (Twitter) posts, threads, photos and videos as text, for an AI agent or a person with a shell. It needs no account, no API key and no browser. Media is never retained: photos and video contact sheets exist only in a private temporary session, and only a text record remains.
 
-- The helper is `~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py` (`x_thread.py` is a compatibility wrapper), derived from the Python port of the user's own OpenCode plugin `x-thread` from `nyanshiba/harness-bonsai` (`.config/opencode/plugins/x-thread/`, commit 6e32b76, MIT). Its text digest format matches the original.
+- The core is a plain Python script (`bin/threadclipperx.py` in the repository; `x_thread.py` is a compatibility wrapper). This connector document and the matching skill are the operating wrapper for MeiMei and Muse; other agents can adapt the same script.
+
+- Provenance: derived from `nyanshiba/muse-tan` `x_thread` (MIT), itself the Python port of the `x-thread` plugin from `nyanshiba/harness-bonsai` (commit 6e32b76). Audited, cut down (no direct-network mode, no browser fallback), and extended with video/caption textification.
 
 - Raw page HTML stays inside the helper. Only the assembled digest or JSON reaches the conversation.
 
@@ -44,7 +46,7 @@ python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "htt
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>" --mode post
 ```
 
-- Add `--media` to clip photos and videos into a private temporary session under `/tmp/threadclipperx-*`. Photos use small/medium/large by `--media-accuracy`, clamped to the original size with small fallback. Videos/GIFs use an MP4 variant from `video.twimg.com` only for the body (10-minute and 20MB caps); the HLS playlist on the same host is read only to find caption tracks, are reduced to a timestamped contact sheet, and the MP4 plus individual frames are deleted inside the helper. `--media-accuracy 1|2|3` sets frame interval to 5s/2s/1s and splits contact sheets at 12 frames. Audio is not guessed or transcribed locally; output states when it is untranscribed and burned-in subtitles may be read from frames.
+- Add `--media` to clip photos and videos into a private temporary session under `/tmp/threadclipperx-*`. Photos use small/medium/large by `--media-accuracy`, clamped to the original size with small fallback. For videos, captions are fetched first from the HLS playlist on `video.twimg.com` (caption track only; auto-generated tracks are labelled and may contain errors), so caption text is still returned when frame extraction is unavailable or fails. The video body uses an MP4 variant from the same host (10-minute and 20MB caps), is reduced to a timestamped contact sheet, and the MP4 plus individual frames are deleted inside the helper. `--media-accuracy 1|2|3` sets a frame-interval guide of 5s/2s/1s with at most 12/20/30 frames (evenly spaced on long videos, at least 6 frames for videos of 1 second or more) and splits contact sheets at 12 frames. Audio is not guessed or transcribed locally; output distinguishes no caption track from a failed caption fetch, and burned-in subtitles may be read from frames.
 
 After reading every temporary image and writing the text record, always run the cleanup command named in the notes/JSON diagnostics, including after a failed reading:
 
@@ -52,7 +54,7 @@ After reading every temporary image and writing the text record, always run the 
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 ```
 
-Cleanup only accepts a ThreadClipperX session directly under the system temp directory and verifies that it no longer exists. No X image, video, frame, or contact sheet is retained by design.
+Cleanup only accepts a marked ThreadClipperX session directly under the system temp directory, reports an error for a missing or unmarked directory, and verifies that it no longer exists. No X image, video, frame, or contact sheet is retained by design.
 
 ## What the build does
 

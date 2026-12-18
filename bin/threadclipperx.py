@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.1"
+VERSION = "1.02.2"
 
 
 class Syndication:
@@ -898,7 +898,11 @@ def cleanup_session(path: str) -> bool:
     parent = os.path.realpath(tempfile.gettempdir())
     if os.path.dirname(real) != parent or not os.path.basename(real).startswith("threadclipperx-"):
         raise ValueError("not a ThreadClipperX temporary session")
-    shutil.rmtree(real, ignore_errors=True)
+    if not os.path.exists(real):
+        raise ValueError("temporary session does not exist (already cleaned up?)")
+    if not os.path.isfile(os.path.join(real, ".threadclipperx-session")):
+        raise ValueError("not a marked ThreadClipperX temporary session")
+    shutil.rmtree(real)
     return not os.path.exists(real)
 
 
@@ -1017,15 +1021,15 @@ def _parse_vtt(text: str) -> list:
 
 
 def fetch_captions(m: dict):
-    """Return caption dict or None. Text only; nothing is saved."""
+    """Return caption dict with status ok/none/error. Text only; nothing saved."""
     hls = m.get("hls_url")
     if not hls:
-        return None
+        return {"status": "none"}
     try:
         master = _video_get_text(hls, 512 * 1024)
         track = _choose_caption_track(master, hls)
         if not track:
-            return None
+            return {"status": "none"}
         playlist = _video_get_text(track["url"], 512 * 1024)
         segment_urls = []
         for line in playlist.splitlines():
@@ -1035,7 +1039,7 @@ def fetch_captions(m: dict):
                 if urlparse(url).hostname == "video.twimg.com":
                     segment_urls.append(url)
         if not segment_urls:
-            return None
+            return {"status": "error"}
         cues, total = [], 0
         for url in segment_urls[:20]:
             text = _video_get_text(url, CAPTION_MAX_BYTES)
@@ -1047,16 +1051,29 @@ def fetch_captions(m: dict):
                 cues = cues[:CAPTION_MAX_CUES]
                 break
         if not cues:
-            return None
-        return {"language": track["language"], "name": track["name"],
+            return {"status": "error"}
+        return {"status": "ok", "language": track["language"], "name": track["name"],
                 "auto_generated": track["auto_generated"], "cues": cues,
-                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES}
+                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES or len(cues) >= CAPTION_MAX_CUES}
     except Exception:
-        return None
+        return {"status": "error"}
 
 
 
 def _media_line(f: dict) -> str:
+    if f.get("type") == "captions":
+        cap = f.get("captions") or {}
+        if cap.get("status") != "ok":
+            return "[media] video contact sheet unavailable; captions: " + ("fetch failed" if cap.get("status") == "error" else "no caption track found")
+        label = (cap.get("name") or cap.get("language") or "").replace(" (auto-generated)", "")
+        lines = ["[media] video contact sheet unavailable; captions below",
+                 f"[captions] {label}" + (" (X auto-generated; may contain errors)" if cap.get("auto_generated") else " (X caption track)")]
+        for cue in cap.get("cues") or []:
+            sec = cue["start_seconds"]
+            lines.append(f"{sec//60:02d}:{sec%60:02d} {cue['text']}")
+        if cap.get("truncated"):
+            lines.append("[captions truncated at the safety cap]")
+        return "\n".join(lines)
     if f.get("type") == "photo":
         dims = f"{f['width']}x{f['height']}" if f.get("width") and f.get("height") else ""
         return f"[media] photo {dims} -> {f['path']} (temporary; discard after textification)".replace("  ", " ")
@@ -1068,8 +1085,8 @@ def _media_line(f: dict) -> str:
         "MP4 already discarded; discard sheet after textification)"
     )
     cap = f.get("captions")
-    if cap:
-        label = cap.get("name") or cap.get("language")
+    if cap and cap.get("status") == "ok":
+        label = (cap.get("name") or cap.get("language") or "").replace(" (auto-generated)", "")
         lines = [line, f"[captions] {label}" + (" (X auto-generated; may contain errors)" if cap.get("auto_generated") else " (X caption track)")]
         for cue in cap.get("cues") or []:
             sec = cue["start_seconds"]
@@ -1121,7 +1138,9 @@ def _contact_sheet(frame_paths, times, out_path, tile_width):
     sheet.save(out_path, "JPEG", quality=82)
 
 
-def _clip_video(post_id: str, index: int, m: dict):
+def _clip_video(post_id: str, index: int, m: dict, captions=None):
+    if captions is None:
+        captions = fetch_captions(m) if m.get("type") == "video" else {"status": "none"}
     duration = (m.get("duration_millis") or 0) / 1000
     if duration > VIDEO_MAX_SECONDS or (duration <= 0 and m.get("type") != "gif"):
         raise ValueError("video duration outside supported range")
@@ -1157,7 +1176,7 @@ def _clip_video(post_id: str, index: int, m: dict):
         max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
         tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
         step = {1: 5.0, 2: 2.0, 3: 1.0}.get(MEDIA_ACCURACY, 5.0)
-        count = max(1, min(max_frames, max(6 if duration >= 3 else 1, math.ceil(duration / step))))
+        count = max(1, min(max_frames, max(6 if duration >= 1 else 1, math.ceil(duration / step))))
         times = [duration * (i + 0.5) / count for i in range(count)]
         frame_paths = []
         for i, t in enumerate(times):
@@ -1182,7 +1201,6 @@ def _clip_video(post_id: str, index: int, m: dict):
                 frame_paths=[fp];times=[0.0]
         if not frame_paths:
             raise ValueError("no frames could be extracted")
-        captions = fetch_captions(m) if m.get("type") == "video" else None
         sheets = []
         chunks = [(frame_paths[i:i+12], times[i:i+12]) for i in range(0, len(frame_paths), 12)]
         for si, (chunk_paths, chunk_times) in enumerate(chunks, 1):
@@ -1195,7 +1213,7 @@ def _clip_video(post_id: str, index: int, m: dict):
                 "duration_seconds": round(duration, 1),
                 "path": sheet, "frame_times": [round(t, 1) for t in chunk_times],
                 "sheet_index": si, "sheet_count": len(chunks),
-                "audio_status": ("X caption track below" if captions else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
+                "audio_status": ("X caption track below" if captions.get("status") == "ok" else "untranscribed (caption fetch failed; burned-in subtitles may be read from frames)" if captions.get("status") == "error" else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
                 "captions": captions if si == 1 else None,
                 "accuracy": MEDIA_ACCURACY, "temporary": True,
             })
@@ -1269,12 +1287,22 @@ def fetch_media(posts) -> list:
                                   "height": m.get("height"), "path": path,
                                   "temporary": True})
                 else:
+                    captions = fetch_captions(m) if m.get("type") == "video" else {"status": "none"}
                     if not video_ready:
+                        if m.get("type") == "video":
+                            files.append({"type": "captions", "captions": captions, "temporary": False})
                         continue
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
+                        if m.get("type") == "video" and captions.get("status") == "ok":
+                            files.append({"type": "captions", "captions": captions, "temporary": False})
                         continue
-                    files.extend(_clip_video(p["id"], i + 1, m))
+                    try:
+                        files.extend(_clip_video(p["id"], i + 1, m, captions))
+                    except Exception:
+                        if m.get("type") == "video":
+                            files.append({"type": "captions", "captions": captions, "temporary": False})
+                        raise
                     videos += 1
                 count += 1
                 saved += 1
