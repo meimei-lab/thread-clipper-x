@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.2"
+VERSION = "1.02.3"
 
 
 class Syndication:
@@ -902,7 +902,10 @@ def cleanup_session(path: str) -> bool:
         raise ValueError("temporary session does not exist (already cleaned up?)")
     if not os.path.isfile(os.path.join(real, ".threadclipperx-session")):
         raise ValueError("not a marked ThreadClipperX temporary session")
-    shutil.rmtree(real)
+    try:
+        shutil.rmtree(real)
+    except OSError as e:
+        raise ValueError(f"could not delete temporary session: {e}") from e
     return not os.path.exists(real)
 
 
@@ -1040,21 +1043,25 @@ def fetch_captions(m: dict):
                     segment_urls.append(url)
         if not segment_urls:
             return {"status": "error"}
-        cues, total = [], 0
-        for url in segment_urls[:20]:
+        cues, total, cue_capped = [], 0, False
+        for si, url in enumerate(segment_urls[:20]):
             text = _video_get_text(url, CAPTION_MAX_BYTES)
             total += len(text.encode("utf-8", "ignore"))
             if total > CAPTION_MAX_BYTES:
                 break
             cues.extend(_parse_vtt(text))
-            if len(cues) >= CAPTION_MAX_CUES:
+            if len(cues) > CAPTION_MAX_CUES:
                 cues = cues[:CAPTION_MAX_CUES]
+                cue_capped = True
+                break
+            if len(cues) == CAPTION_MAX_CUES and si + 1 < min(len(segment_urls), 20):
+                cue_capped = True
                 break
         if not cues:
             return {"status": "error"}
         return {"status": "ok", "language": track["language"], "name": track["name"],
                 "auto_generated": track["auto_generated"], "cues": cues,
-                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES or len(cues) >= CAPTION_MAX_CUES}
+                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES or cue_capped}
     except Exception:
         return {"status": "error"}
 
@@ -1063,10 +1070,11 @@ def fetch_captions(m: dict):
 def _media_line(f: dict) -> str:
     if f.get("type") == "captions":
         cap = f.get("captions") or {}
+        reason = f.get("reason") or "video contact sheet unavailable"
         if cap.get("status") != "ok":
-            return "[media] video contact sheet unavailable; captions: " + ("fetch failed" if cap.get("status") == "error" else "no caption track found")
+            return f"[media] {reason}; captions: " + ("fetch failed" if cap.get("status") == "error" else "no caption track found")
         label = (cap.get("name") or cap.get("language") or "").replace(" (auto-generated)", "")
-        lines = ["[media] video contact sheet unavailable; captions below",
+        lines = [f"[media] {reason}; captions below",
                  f"[captions] {label}" + (" (X auto-generated; may contain errors)" if cap.get("auto_generated") else " (X caption track)")]
         for cue in cap.get("cues") or []:
             sec = cue["start_seconds"]
@@ -1290,18 +1298,18 @@ def fetch_media(posts) -> list:
                     captions = fetch_captions(m) if m.get("type") == "video" else {"status": "none"}
                     if not video_ready:
                         if m.get("type") == "video":
-                            files.append({"type": "captions", "captions": captions, "temporary": False})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (missing dependency)"})
                         continue
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
                         if m.get("type") == "video" and captions.get("status") == "ok":
-                            files.append({"type": "captions", "captions": captions, "temporary": False})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (missing dependency)"})
                         continue
                     try:
                         files.extend(_clip_video(p["id"], i + 1, m, captions))
                     except Exception:
                         if m.get("type") == "video":
-                            files.append({"type": "captions", "captions": captions, "temporary": False})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet failed; captions only"})
                         raise
                     videos += 1
                 count += 1
@@ -1312,7 +1320,7 @@ def fetch_media(posts) -> list:
         if files:
             p["media_files"] = files
     if capped:
-        notes.append("media clipping stopped at the run cap; later media was not fetched.")
+        notes.append("media clipping stopped at the run cap; later contact sheets/photos were not fetched (caption text may still be included).")
     if saved == 0 and MEDIA_SESSION_DIR:
         shutil.rmtree(MEDIA_SESSION_DIR, ignore_errors=True)
         if not os.path.exists(MEDIA_SESSION_DIR):
