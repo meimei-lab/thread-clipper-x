@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.4"
+VERSION = "1.02.5"
 
 
 class Syndication:
@@ -891,8 +891,10 @@ def _media_session() -> str:
 
 def cleanup_session(path: str) -> bool:
     """Delete one ThreadClipperX temp session and verify it is gone."""
+    if not path:
+        raise ValueError("not a ThreadClipperX temporary session")
     path = path.rstrip(os.sep)
-    if os.path.islink(path):
+    if not path or os.path.islink(path):
         raise ValueError("not a ThreadClipperX temporary session")
     real = os.path.realpath(path)
     parent = os.path.realpath(tempfile.gettempdir())
@@ -900,8 +902,11 @@ def cleanup_session(path: str) -> bool:
         raise ValueError("not a ThreadClipperX temporary session")
     if not os.path.exists(real):
         raise ValueError("temporary session does not exist (already cleaned up?)")
-    if not os.path.isfile(os.path.join(real, ".threadclipperx-session")):
+    marker = os.path.join(real, ".threadclipperx-session")
+    if os.path.islink(marker) or not os.path.isfile(marker):
         raise ValueError("not a marked ThreadClipperX temporary session")
+    if hasattr(os, "getuid") and os.lstat(real).st_uid != os.getuid():
+        raise ValueError("not a ThreadClipperX temporary session")
     try:
         shutil.rmtree(real)
     except OSError as e:
@@ -953,7 +958,7 @@ def _video_get_text(url: str, max_bytes: int):
     u = urlparse(url)
     if u.scheme != "https" or u.hostname != "video.twimg.com":
         raise ValueError("unexpected caption host")
-    req = u.path + (("?" + u.query) if u.query else "")
+    req = (u.path or "/") + (("?" + u.query) if u.query else "")
     status, _h, body = VIDEO_CLIENT.get(
         req, headers={"user-agent": USER_AGENT, "accept": "*/*"}, max_bytes=max_bytes)
     if status != 200:
@@ -977,32 +982,35 @@ def _choose_caption_track(master: str, base_url: str):
             if not uri:
                 continue
             url = urljoin(base_url, uri)
-            if urlparse(url).hostname != "video.twimg.com":
+            if urlparse(url).scheme != "https" or urlparse(url).hostname != "video.twimg.com":
                 continue
             lang = (a.get("LANGUAGE") or "").lower()
-            auto = "auto-generated" in (a.get("CHARACTERISTICS") or "") or "auto-generated" in (a.get("NAME") or "")
+            auto = "auto-generated" in (a.get("CHARACTERISTICS") or "").lower() or "auto-generated" in (a.get("NAME") or "").lower()
             tracks.append({"language": lang or "und", "name": a.get("NAME") or lang,
                            "auto_generated": auto, "url": url})
     if not tracks:
         return None
     def rank(t):
-        lang_rank = {"ja": 0, "en": 1}.get(t["language"], 2)
+        lang_rank = {"ja": 0, "en": 1}.get(t["language"].split("-")[0].split("_")[0], 2)
         return (lang_rank, 1 if t["auto_generated"] else 0)
     return sorted(tracks, key=rank)[0]
 
 
-def _parse_vtt(text: str) -> list:
+def _parse_vtt(text: str, limit: int = CAPTION_MAX_CUES) -> list:
     cues = []
     blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n"))
     for block in blocks:
         lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        timing = None
+        if not lines or lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+            continue
+        timing = end = None
         body_lines = []
         for ln in lines:
-            m = re.match(r"(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->", ln)
+            m = re.match(r"(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})", ln)
             if m:
                 timing = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            elif timing is not None and not ln.startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                end = int(m.group(5) or 0) * 3600 + int(m.group(6)) * 60 + int(m.group(7))
+            elif timing is not None:
                 body_lines.append(re.sub(r"<[^>]+>", "", ln))
         if timing is None or not body_lines:
             continue
@@ -1010,15 +1018,15 @@ def _parse_vtt(text: str) -> list:
         body = re.sub(r"\s+", " ", body)
         if not body:
             continue
-        # Rolling auto-captions repeat a growing prefix; keep the longest.
-        if cues and (body.startswith(cues[-1]["text"]) or cues[-1]["text"].startswith(body)):
+        # Rolling auto-captions repeat a growing prefix; merge only when adjacent in time.
+        if cues and timing <= cues[-1].get("end_seconds", cues[-1]["start_seconds"]) + 2 and (
+                body.startswith(cues[-1]["text"]) or cues[-1]["text"].startswith(body)):
             if len(body) > len(cues[-1]["text"]):
                 cues[-1]["text"] = body
+            cues[-1]["end_seconds"] = max(cues[-1].get("end_seconds", end), end)
             continue
-        if cues and body == cues[-1]["text"]:
-            continue
-        cues.append({"start_seconds": timing, "text": body})
-        if len(cues) >= CAPTION_MAX_CUES:
+        cues.append({"start_seconds": timing, "end_seconds": end, "text": body})
+        if len(cues) >= limit:
             break
     return cues
 
@@ -1039,29 +1047,37 @@ def fetch_captions(m: dict):
             line = line.strip()
             if line and not line.startswith("#"):
                 url = urljoin(track["url"], line)
-                if urlparse(url).hostname == "video.twimg.com":
+                if urlparse(url).scheme == "https" and urlparse(url).hostname == "video.twimg.com":
                     segment_urls.append(url)
         if not segment_urls:
             return {"status": "error"}
         cues, total, cue_capped = [], 0, False
-        for si, url in enumerate(segment_urls[:20]):
-            text = _video_get_text(url, CAPTION_MAX_BYTES)
+        for url in segment_urls[:20]:
+            try:
+                text = _video_get_text(url, CAPTION_MAX_BYTES)
+            except ResponseTooLarge:
+                if cues:
+                    cue_capped = True
+                    break
+                raise
+            if not text.lstrip("\ufeff \t\r\n").startswith("WEBVTT"):
+                raise ValueError("caption segment is not WebVTT")
             total += len(text.encode("utf-8", "ignore"))
             if total > CAPTION_MAX_BYTES:
+                cue_capped = True
                 break
-            cues.extend(_parse_vtt(text))
+            cues.extend(_parse_vtt(text, limit=CAPTION_MAX_CUES + 1 - len(cues)))
             if len(cues) > CAPTION_MAX_CUES:
                 cues = cues[:CAPTION_MAX_CUES]
                 cue_capped = True
                 break
-            if len(cues) == CAPTION_MAX_CUES and si + 1 < min(len(segment_urls), 20):
-                cue_capped = True
-                break
         if not cues:
-            return {"status": "error"}
+            return {"status": "none"}
+        for cue in cues:
+            cue.pop("end_seconds", None)
         return {"status": "ok", "language": track["language"], "name": track["name"],
                 "auto_generated": track["auto_generated"], "cues": cues,
-                "truncated": len(segment_urls) > 20 or total > CAPTION_MAX_BYTES or cue_capped}
+                "truncated": len(segment_urls) > 20 or cue_capped}
     except Exception:
         return {"status": "error"}
 
@@ -1156,7 +1172,7 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
     if not variant:
         raise ValueError("no MP4 variant within size cap")
     u = urlparse(variant["url"])
-    req = u.path + (("?" + u.query) if u.query else "")
+    req = (u.path or "/") + (("?" + u.query) if u.query else "")
     status, _h, body = VIDEO_CLIENT.get(
         req, headers={"user-agent": USER_AGENT, "accept": "video/mp4,*/*"}, max_bytes=VIDEO_MAX_BYTES)
     if status != 200 or not body or len(body) > VIDEO_MAX_BYTES:
@@ -1258,7 +1274,8 @@ def fetch_media(posts) -> list:
     for p in posts:
         files = []
         for i, m in enumerate(p.get("media") or []):
-            if count >= MEDIA_MAX_FILES:
+            count += 1
+            if count > MEDIA_MAX_FILES:
                 capped = True
                 break
             try:
@@ -1303,16 +1320,15 @@ def fetch_media(posts) -> list:
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
                         if m.get("type") == "video" and captions.get("status") == "ok":
-                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (run cap); captions only"})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (run cap)"})
                         continue
                     try:
                         files.extend(_clip_video(p["id"], i + 1, m, captions))
                     except Exception:
                         if m.get("type") == "video":
-                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet failed; captions only"})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet failed"})
                         raise
                     videos += 1
-                count += 1
                 saved += 1
             except Exception as e:
                 failed += 1
@@ -1360,7 +1376,7 @@ def render(t: Thread) -> str:
             lines.append(f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}{_fav_suffix(q)}")
             lines.append(f"  {post_text(q).replace(chr(10), ' ')}")
             for f in q.get("media_files") or []:
-                lines.append(f"  {_media_line(f)}")
+                lines.append("  " + _media_line(f).replace("\n", "\n  "))
     if t.ancestors:
         lines += [
             "",
@@ -1371,7 +1387,7 @@ def render(t: Thread) -> str:
             lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'}{_fav_suffix(p)} → {p['parent'] or '-'}")
             lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
             for f in p.get("media_files") or []:
-                lines.append(f"  {_media_line(f)}")
+                lines.append("  " + _media_line(f).replace("\n", "\n  "))
     if t.replies:
         lines += ["", f"[x-thread] replies by others ({len(t.replies)}):"]
         for p in t.replies:

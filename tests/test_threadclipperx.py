@@ -57,6 +57,26 @@ class WordingTest(unittest.TestCase):
             tcx.cleanup_session("/tmp/threadclipperx-definitely-missing-xyz")
 
 
+class CarbonFinalTest(unittest.TestCase):
+    def test_distant_repeat_kept(self):
+        vtt = ("WEBVTT\n\n00:00:02.000 --> 00:00:05.000\nThank you for watching\n\n"
+               "00:01:30.000 --> 00:01:32.000\nThank you\n")
+        self.assertEqual(len(tcx._parse_vtt(vtt)), 2)
+
+    def test_note_body_kept(self):
+        vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nNOTE: this applies to v2\n"
+        self.assertEqual(tcx._parse_vtt(vtt)[0]["text"], "NOTE: this applies to v2")
+
+    def test_limit_plus_one(self):
+        vtt = "WEBVTT\n\n" + "\n\n".join(
+            f"00:{i//60:02d}:{i%60:02d}.000 --> 00:{i//60:02d}:{i%60:02d}.500\nline {i}" for i in range(450))
+        self.assertEqual(len(tcx._parse_vtt(vtt, limit=401)), 401)
+
+    def test_cleanup_empty_rejected(self):
+        with self.assertRaises(ValueError):
+            tcx.cleanup_session("")
+
+
 if __name__ == "__main__":
     unittest.main()
 
