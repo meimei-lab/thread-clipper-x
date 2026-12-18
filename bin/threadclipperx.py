@@ -242,7 +242,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.03.0"
+VERSION = "1.03.1"
 
 
 class Syndication:
@@ -1122,9 +1122,14 @@ def _media_line(f: dict) -> str:
         return "\n".join(lines)
     tr = f.get("transcript")
     if tr and tr.get("status") == "ok":
-        return line + "\n[transcript] local ASR command (may contain errors)\n" + tr.get("text", "")
+        out = line + "\n[transcript] local ASR command (may contain errors)\n" + tr.get("text", "")
+        if tr.get("truncated"):
+            out += "\n[transcript truncated at the safety cap]"
+        return out
     if tr and tr.get("status") == "error":
         return line + "\n[transcript] local ASR command failed; audio untranscribed"
+    if tr and tr.get("status") == "none":
+        return line + "\n[transcript] no speech detected by local ASR command"
     return line
 
 
@@ -1175,35 +1180,51 @@ def _run_asr(mp4: str, session: str):
     The command is chosen by the operator via --asr-command, never from
     post content. It receives the WAV path as its last argument, or in
     place of a literal {audio} token, and prints the transcript to
-    stdout. No model is bundled; audio is deleted afterwards.
+    stdout. No model is bundled; audio and any sidecar files the
+    command writes beside it are deleted afterwards.
+    Status "none" means no audio stream or no speech detected, which
+    is distinct from "error" (the command itself failed).
     """
-    wav = os.path.join(session, f".asr-{secrets.token_hex(4)}.wav")
     try:
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mp4,
-                        "-vn", "-ac", "1", "-ar", "16000", wav],
-                       check=True, timeout=60,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        argv = shlex.split(ASR_COMMAND)
-        if not argv:
+        argv = shlex.split(ASR_COMMAND or "")
+    except ValueError:
+        return {"status": "error"}
+    if not argv:
+        return {"status": "error"}
+    asr_dir = os.path.join(session, f".asr-{secrets.token_hex(4)}")
+    wav = os.path.join(asr_dir, "audio.wav")
+    try:
+        os.makedirs(asr_dir, exist_ok=True)
+        ff = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", mp4,
+                             "-vn", "-ac", "1", "-ar", "16000", wav],
+                            timeout=60, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
+        if ff.returncode != 0:
+            err = (ff.stderr or "").lower()
+            if ("does not contain any stream" in err
+                    or "matches no streams" in err
+                    or "output file #0 does not contain" in err):
+                return {"status": "none"}
             return {"status": "error"}
         if any("{audio}" in a for a in argv):
             argv = [a.replace("{audio}", wav) for a in argv]
         else:
             argv = argv + [wav]
-        out = subprocess.run(argv, timeout=300, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True,
-                             encoding="utf-8", errors="replace")
-        text = (out.stdout or "").strip()[:200000]
-        if out.returncode != 0 or not text:
+        out = subprocess.run(argv, timeout=300, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", errors="replace")
+        if out.returncode != 0:
             return {"status": "error"}
-        return {"status": "ok", "text": text}
+        raw = (out.stdout or "").strip()
+        if not raw:
+            return {"status": "none"}
+        return {"status": "ok", "text": raw[:200000],
+                "truncated": len(raw) > 200000}
     except Exception:
         return {"status": "error"}
     finally:
-        try:
-            os.remove(wav)
-        except OSError:
-            pass
+        shutil.rmtree(asr_dir, ignore_errors=True)
 
 
 def _clip_video(post_id: str, index: int, m: dict, captions=None):
@@ -1231,9 +1252,8 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
     try:
         with open(mp4, "wb") as fh:
             fh.write(body)
-        deadline = time.monotonic() + 45
         if duration <= 0:
-            probe = subprocess.run(["ffmpeg", "-nostdin", "-i", mp4], timeout=max(1, deadline-time.monotonic()),
+            probe = subprocess.run(["ffmpeg", "-nostdin", "-i", mp4], timeout=15,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
             dm = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr or "")
             if not dm:
@@ -1244,6 +1264,9 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
         transcript = None
         if ASR_COMMAND and m.get("type") == "video" and captions.get("status") != "ok":
             transcript = _run_asr(mp4, session)
+        # フレーム抽出の制限時間は ASR の後に数える (ASR が長くても
+        # 文字起こしとシートを道連れにしない)
+        deadline = time.monotonic() + 45
         max_frames = {1: 12, 2: 20, 3: 30}.get(MEDIA_ACCURACY, 12)
         tile_width = {1: 512, 2: 640, 3: 768}.get(MEDIA_ACCURACY, 512)
         step = {1: 5.0, 2: 2.0, 3: 1.0}.get(MEDIA_ACCURACY, 5.0)
@@ -1284,7 +1307,7 @@ def _clip_video(post_id: str, index: int, m: dict, captions=None):
                 "duration_seconds": round(duration, 1),
                 "path": sheet, "frame_times": [round(t, 1) for t in chunk_times],
                 "sheet_index": si, "sheet_count": len(chunks),
-                "audio_status": ("X caption track below" if captions.get("status") == "ok" else "local ASR transcript below" if transcript and transcript.get("status") == "ok" else "untranscribed (caption fetch failed; burned-in subtitles may be read from frames)" if captions.get("status") == "error" else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
+                "audio_status": ("X caption track below" if captions.get("status") == "ok" and si == 1 else "X caption track on sheet 1" if captions.get("status") == "ok" else "local ASR transcript below" if transcript and transcript.get("status") == "ok" and si == 1 else "local ASR transcript on sheet 1" if transcript and transcript.get("status") == "ok" else "no speech detected by local ASR command" if transcript and transcript.get("status") == "none" else "untranscribed (local ASR command failed; burned-in subtitles may be read from frames)" if transcript and transcript.get("status") == "error" else "untranscribed (caption fetch failed; burned-in subtitles may be read from frames)" if captions.get("status") == "error" else "untranscribed (no caption track found; burned-in subtitles may be read from frames)"),
                 "captions": captions if si == 1 else None,
                 "transcript": transcript if si == 1 else None,
                 "accuracy": MEDIA_ACCURACY, "temporary": True,

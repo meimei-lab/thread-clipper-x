@@ -88,6 +88,65 @@ class AsrHookTest(unittest.TestCase):
     def test_asr_command_unset_by_default(self):
         self.assertIsNone(tcx.ASR_COMMAND)
 
+    def _make_mp4(self, session, with_audio=True):
+        import subprocess
+        mp4 = os.path.join(session, "in.mp4")
+        args = ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                "-i", "color=black:s=64x64:d=1:r=5"]
+        if with_audio:
+            args += ["-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                     "-shortest"]
+        args += ["-y", mp4]
+        subprocess.run(args, check=True)
+        return mp4
+
+    def test_run_asr_dummy_command_and_sidecar_cleanup(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as session:
+            mp4 = self._make_mp4(session)
+            old = tcx.ASR_COMMAND
+            tcx.ASR_COMMAND = ("python3 -c \"import sys,os; "
+                               "open(sys.argv[1]+'.txt','w').write('x'); "
+                               "print('hello asr')\"")
+            try:
+                res = tcx._run_asr(mp4, session)
+            finally:
+                tcx.ASR_COMMAND = old
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["text"], "hello asr")
+            # WAV と副産物 .txt が残っていない
+            self.assertEqual(os.listdir(session), ["in.mp4"])
+
+    def test_run_asr_no_audio_stream_is_none(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as session:
+            mp4 = self._make_mp4(session, with_audio=False)
+            old = tcx.ASR_COMMAND
+            tcx.ASR_COMMAND = "python3 -c \"print('should not run')\""
+            try:
+                res = tcx._run_asr(mp4, session)
+            finally:
+                tcx.ASR_COMMAND = old
+            self.assertEqual(res["status"], "none")
+
+    def test_run_asr_empty_output_is_none(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as session:
+            mp4 = self._make_mp4(session)
+            old = tcx.ASR_COMMAND
+            tcx.ASR_COMMAND = "python3 -c \"pass\""
+            try:
+                res = tcx._run_asr(mp4, session)
+            finally:
+                tcx.ASR_COMMAND = old
+            self.assertEqual(res["status"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

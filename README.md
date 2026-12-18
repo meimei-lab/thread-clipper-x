@@ -15,6 +15,7 @@ python3 bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 - 字幕：動画のHLS配信リストに字幕トラックがあれば、時刻付きテキストとして出力します（自動生成字幕はその旨を明記。誤変換があり得ます）。字幕ファイルは保存しません。字幕はフレーム抽出より先に取るので、画像側が失敗しても字幕テキストは出ます。取得失敗と字幕なしは区別して表示します
 - `--json`：構造化出力。一時セッションと破棄要否も含みます
 - `--mode post`：投稿1件だけを速く読む。長文は途中で切れる可能性があります
+- `--asr-command '<コマンド>'`：字幕トラックが無い動画で、好きな音声認識モデルを後付けできる差し込み口。一時的な16kHzモノラル音声を取り出してコマンドに渡し（最後の引数、または `{audio}` の位置）、標準出力を文字起こしとして明記して出します。モデルは同梱しません。音声と副産物ファイルは終わったら消えます。発話なしとコマンド失敗は区別して表示します
 
 ## 設計
 
@@ -23,7 +24,7 @@ python3 bin/threadclipperx.py --cleanup /tmp/threadclipperx-...
 - 直結ネットワークモードを持たない。分岐コードも存在しない
 - 読めなかった時にブラウザへ fallback しない。失敗と理由を返して止まる
 - 画像・動画・フレームを保管しない。Xのコンテンツは消費し、テキスト記録と投稿IDだけを残す
-- 音声は推測で文字起こししない。Xの字幕トラックがあれば拾い、無ければ未文字起こしと明記する。音声認識モデルは入れない
+- 音声は推測で文字起こししない。Xの字幕トラックがあれば拾い、無ければ未文字起こしと明記する。音声認識モデルは同梱なし。使う人が `--asr-command` で好きなモデルを後付けできる
 - 応答サイズに上限があり、投稿側の失敗（Exit code 3）と経路側の失敗（Exit code 4）を区別する
 - 印付きの古い一時セッション（1時間以上）は起動時に自動削除する
 - 一括収集やポーリングには使わない
@@ -37,14 +38,3 @@ ThreadClipperXは、nyanshiba/muse-tan の `x_thread`（MIT）を監査し、危
 syndicationエンドポイントはXの非公式・未文書化のもので、予告なく変更・廃止される可能性があります。
 
 
-## Optional local speech recognition
-
-No ASR model is bundled. If you have a local speech-recognition tool
-(for example whisper.cpp or a Japanese model of your choice), pass it
-with `--asr-command '<cmd>'`. For videos without an X caption track,
-the helper extracts temporary 16 kHz mono audio, runs your command
-with the WAV path as its last argument (or in place of a literal
-`{audio}` token), and prints its stdout as a transcript labelled
-"local ASR command (may contain errors)". The audio file is deleted
-afterwards. The command is chosen by the operator only; it is never
-taken from post content.
