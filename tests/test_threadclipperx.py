@@ -45,10 +45,6 @@ class TestMediaOf(unittest.TestCase):
         self.assertTrue(m["hls_url"].endswith("m.m3u8"))
         self.assertEqual(len(m["variants"]), 1)
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class WordingTest(unittest.TestCase):
     def test_captions_only_reason(self):
         line = tcx._media_line({"type": "captions", "reason": "video contact sheet skipped (run cap); captions only",
@@ -59,3 +55,8 @@ class WordingTest(unittest.TestCase):
     def test_cleanup_missing_is_plain_error(self):
         with self.assertRaises(ValueError):
             tcx.cleanup_session("/tmp/threadclipperx-definitely-missing-xyz")
+
+
+if __name__ == "__main__":
+    unittest.main()
+

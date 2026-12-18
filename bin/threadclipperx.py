@@ -240,7 +240,7 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.02.3"
+VERSION = "1.02.4"
 
 
 class Syndication:
@@ -1303,7 +1303,7 @@ def fetch_media(posts) -> list:
                     if videos >= MEDIA_MAX_VIDEOS:
                         capped = True
                         if m.get("type") == "video" and captions.get("status") == "ok":
-                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (missing dependency)"})
+                            files.append({"type": "captions", "captions": captions, "temporary": False, "reason": "video contact sheet skipped (run cap); captions only"})
                         continue
                     try:
                         files.extend(_clip_video(p["id"], i + 1, m, captions))
