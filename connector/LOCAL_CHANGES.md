@@ -62,3 +62,4 @@ Direct-network would require flipping the global Direct network protocols > "oth
   bundled; audio deleted afterwards; command never taken from post
   content. Prompted by an early user's Muse attaching a Japanese ASR
   model (Haas-ja) to its copy.
+- v1.03.1 (2026-12-18): Carbon audit fixes for the ASR hook — frame deadline separated from ASR runtime, silent/no-speech distinguished from command failure, stdin blocked and side files cleaned up, docs/tests synced (18 tests).
