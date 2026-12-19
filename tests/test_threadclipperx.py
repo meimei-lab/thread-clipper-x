@@ -182,6 +182,40 @@ class MirrorMappingTest(unittest.TestCase):
         self.assertTrue(p["media"][0]["hls_url"].endswith("m.m3u8"))
         self.assertEqual(len(p["media"][0]["variants"]), 1)
 
+    def test_article_content_blocks_and_entity_map(self):
+        article = {"title": "My Article", "preview_text": "Intro para.",
+                   "content": {
+                       "blocks": [
+                           {"type": "unstyled", "text": "Intro para."},
+                           {"type": "header-two", "text": "Section"},
+                           {"type": "unordered-list-item", "text": "one"},
+                           {"type": "unordered-list-item", "text": "two"},
+                           {"type": "ordered-list-item", "text": "first"},
+                           {"type": "blockquote", "text": "quoted line"},
+                           {"type": "atomic", "text": " ",
+                            "entityRanges": [{"key": 0, "offset": 0,
+                                              "length": 1}]},
+                           {"type": "atomic", "text": " ",
+                            "entityRanges": [{"key": 1, "offset": 0,
+                                              "length": 1}]},
+                           {"type": "unstyled", "text": "Closing."}],
+                       "entityMap": {
+                           "0": {"type": "MEDIA", "data": {}},
+                           "1": {"type": "CODE",
+                                 "data": {"code": "print('hi')",
+                                          "language": "python"}}}}}
+        title, preview, body = tcx._article_fields(article)
+        self.assertEqual(title, "My Article")
+        self.assertIn("# My Article", body)
+        self.assertIn("Intro para.", body)
+        self.assertIn("## Section", body)
+        self.assertIn("- one\n- two", body)
+        self.assertIn("1. first", body)
+        self.assertIn("> quoted line", body)
+        self.assertIn("[media]", body)
+        self.assertIn("```python\nprint('hi')\n```", body)
+        self.assertTrue(body.rstrip().endswith("Closing."))
+
     def test_vx_mapping_degraded_fields(self):
         d = {"tweetID": "2000000000000000003", "text": "hi",
              "user_screen_name": "someone", "likes": 1,
@@ -277,10 +311,10 @@ class UpdateCheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "state.json")
             tcx.note_main_route_failure(now=0, state_path=path,
-                                        fetch_latest=lambda: "v1.04.0")
+                                        fetch_latest=lambda: "v1.04.1")
             self.assertIsNone(tcx.note_main_route_failure(
                 now=30 * 86400, state_path=path,
-                fetch_latest=lambda: "v1.04.0"))
+                fetch_latest=lambda: "v1.04.1"))
             tcx.note_main_route_success(state_path=path)
             state = tcx._load_state(path)
             self.assertNotIn("first_main_route_failure", state)

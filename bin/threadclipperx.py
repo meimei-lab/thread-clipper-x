@@ -272,7 +272,7 @@ PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
 MIRROR_MAX_BYTES = 4 * 1024 * 1024
-VERSION = "1.04.0"
+VERSION = "1.04.1"
 
 
 class Syndication:
@@ -689,6 +689,120 @@ def _fx_media(s: dict) -> list:
     return out
 
 
+def _article_entity(entity_map, key):
+    if isinstance(entity_map, dict):
+        for k in (key, str(key)):
+            if isinstance(entity_map.get(k), dict):
+                return entity_map[k]
+    elif isinstance(entity_map, list):
+        for entry in entity_map:
+            if isinstance(entry, dict) and str(entry.get("key")) == str(key):
+                value = entry.get("value")
+                return value if isinstance(value, dict) else entry
+    return None
+
+
+def _atomic_block_text(block, entity_map):
+    """Render an atomic Draft.js block via its entity, or None to skip."""
+    for rng in block.get("entityRanges") or []:
+        if not isinstance(rng, dict):
+            continue
+        ent = _article_entity(entity_map, rng.get("key"))
+        if not ent:
+            continue
+        etype = str(ent.get("type") or "").upper()
+        data = ent.get("data") if isinstance(ent.get("data"), dict) else {}
+        if "CODE" in etype:
+            code = next((data[k] for k in ("code", "text", "content")
+                         if isinstance(data.get(k), str) and data[k].strip()),
+                        None)
+            if code:
+                lang = data.get("language")
+                fence = lang if isinstance(lang, str) and lang.isalnum() else ""
+                return f"```{fence}\n{code.rstrip()}\n```"
+            continue
+        if etype == "MARKDOWN":
+            md = next((data[k] for k in ("markdown", "text", "content")
+                       if isinstance(data.get(k), str) and data[k].strip()),
+                      None)
+            if md:
+                return md.strip()
+            continue
+        if etype in ("MEDIA", "IMAGE", "VIDEO", "GIF", "PHOTO"):
+            caption = next((data[k] for k in ("caption", "alt", "altText")
+                            if isinstance(data.get(k), str) and data[k].strip()),
+                           None)
+            return f"[media: {caption.strip()}]" if caption else "[media]"
+        if etype in ("DIVIDER", "HORIZONTAL_RULE"):
+            return "---"
+    return None
+
+
+def _render_article_blocks(blocks, entity_map=None):
+    """Draft.js blocks -> markdown-ish text (headings, lists, quotes, code)."""
+    if not isinstance(blocks, list):
+        return None
+    parts = []
+    pending_list = []   # (ordered, text) run, flushed as one block
+    pending_code = []
+
+    def flush():
+        if pending_list:
+            lines = []
+            n = 0
+            for ordered, text in pending_list:
+                if ordered:
+                    n += 1
+                    lines.append(f"{n}. {text}")
+                else:
+                    lines.append(f"- {text}")
+            parts.append("\n".join(lines))
+            pending_list.clear()
+        if pending_code:
+            parts.append("```\n" + "\n".join(pending_code) + "\n```")
+            pending_code.clear()
+
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type") or "unstyled"
+        text = b.get("text") if isinstance(b.get("text"), str) else ""
+        if btype == "atomic":
+            flush()
+            rendered = _atomic_block_text(b, entity_map)
+            if rendered:
+                parts.append(rendered)
+            continue
+        if not text.strip():
+            continue
+        if btype in ("unordered-list-item", "list-item"):
+            if pending_code:
+                flush()
+            pending_list.append((False, text.strip()))
+        elif btype == "ordered-list-item":
+            if pending_code:
+                flush()
+            pending_list.append((True, text.strip()))
+        elif btype == "code-block":
+            if pending_list:
+                flush()
+            pending_code.append(text.rstrip())
+        else:
+            flush()
+            if btype.startswith("header-"):
+                level = {"header-one": 1, "header-two": 2,
+                         "header-three": 3, "header-four": 4,
+                         "header-five": 5, "header-six": 6}.get(btype, 2)
+                parts.append("#" * level + " " + text.strip())
+            elif btype == "blockquote":
+                parts.append("\n".join("> " + ln for ln in text.splitlines()))
+            else:
+                parts.append(text)
+    flush()
+    body = "\n\n".join(parts).strip()
+    return body or None
+
+
 def _article_fields(article):
     """(title, preview, body) from a mirror article object, any shape."""
     if not isinstance(article, dict):
@@ -701,12 +815,18 @@ def _article_fields(article):
         if isinstance(v, str) and v.strip():
             body = v
             break
-    if body is None and isinstance(article.get("blocks"), list):
-        texts = [b.get("text") for b in article["blocks"]
-                 if isinstance(b, dict) and isinstance(b.get("text"), str)
-                 and b["text"].strip()]
-        if texts:
-            body = "\n\n".join(texts)
+    if body is None:
+        # FxEmbed v2 carries the Draft.js document at content.blocks
+        # with content.entityMap for atomic (media/code) blocks.
+        content = article.get("content")
+        if isinstance(content, dict):
+            body = _render_article_blocks(content.get("blocks"),
+                                          content.get("entityMap"))
+    if body is None:
+        body = _render_article_blocks(article.get("blocks"),
+                                      article.get("entityMap"))
+    if body and title and title.strip() not in body:
+        body = f"# {title.strip()}\n\n{body}"
     return title, preview, body
 
 
