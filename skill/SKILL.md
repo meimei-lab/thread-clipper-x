@@ -10,7 +10,7 @@
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py --allow-route-fallback -- '<url>'
 ```
 
-- Routes (v1.04.1): the syndication endpoint closed with HTTP 403 on 2026-12-19, so the primary route is the FxEmbed mirror (`api.fxtwitter.com`), with VxTwitter as a degraded fallback. Mirror routes are unofficial third-party dependencies: the post ID and this machine's IP address go to the mirror operator. The output notes disclose the route used; relay that when it matters. Syndication runs only when explicitly selected (`--route syndication`); never auto-try it.
+- Routes (v1.04.2): the syndication endpoint closed with HTTP 403 on 2026-12-19, so the primary route is the FxEmbed mirror (`api.fxtwitter.com`), with VxTwitter as a degraded fallback. Mirror routes are unofficial third-party dependencies: the post ID and this machine's IP address go to the mirror operator. The output notes disclose the route used; relay that when it matters. Syndication runs only when explicitly selected (`--route syndication`); never auto-try it.
 - Household standing permission (this household, settled 2026-12-19): switching from FxEmbed to VxTwitter on a route-side failure is pre-permitted, so pass `--allow-route-fallback` by default and disclose the fallback from the output notes. Other households: write your own permission here, e.g. "VxTwitter fallback is / is not pre-permitted"; without the flag the helper stops with exit code 5 and a proposal to consult the owner before re-running with `--route vx`.
 
 - Use `--mode post` only when the user wants the single post and speed matters more than completeness.

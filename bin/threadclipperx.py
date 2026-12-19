@@ -272,7 +272,8 @@ PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
 MIRROR_MAX_BYTES = 4 * 1024 * 1024
-VERSION = "1.04.1"
+VERSION = "1.04.2"
+LAST_UPDATED = "2026-12-19"  # internal: update-check judgement only
 
 
 class Syndication:
@@ -322,10 +323,26 @@ class FetchFailure(Exception):
         self.status = status
 
 
+def _is_post_envelope(body: bytes, status: int) -> bool:
+    """True when a 401/403 body is the mirror's own JSON error envelope
+    (matching code plus message/reason), i.e. a genuine post-side refusal
+    such as a protected account. A blanket route closure (bare
+    {"error": "Forbidden."}, an HTML challenge page, ...) has no such
+    envelope and must classify route-side so the exit-5 proposal,
+    fallback, and update check still fire if a mirror closes."""
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return False
+    return (isinstance(data, dict) and data.get("code") == status
+            and bool(data.get("message") or data.get("reason")))
+
+
 def _mirror_get(client, path: str):
     """GET JSON from a fixed mirror host. Return (data, category, status).
 
-    category is None on success, "post" for 401/403/404/410, else "route".
+    category is None on success; "post" for 404/410 and for 401/403 with
+    the mirror's own error envelope; else "route".
     Same-host redirects only (KeepAliveHTTPS), bounded read.
     """
     try:
@@ -338,7 +355,11 @@ def _mirror_get(client, path: str):
     except Exception:
         return None, "route", "transport"
     if status != 200:
-        return None, ("post" if status in (401, 403, 404, 410) else "route"), status
+        if status in (404, 410):
+            return None, "post", status
+        if status in (401, 403) and _is_post_envelope(body, status):
+            return None, "post", status
+        return None, "route", status
     try:
         data = json.loads(body.decode("utf-8", "replace"))
     except Exception:
@@ -352,7 +373,12 @@ def fx_fetch(path: str):
     data, category, status = _mirror_get(FX_CLIENT, path)
     if category is None and data.get("code") not in (200, None):
         code = data.get("code")
-        category = "post" if code in (401, 403, 404, 410) else "route"
+        if code in (404, 410) or (
+                code in (401, 403)
+                and (data.get("message") or data.get("reason"))):
+            category = "post"
+        else:
+            category = "route"
         return None, category, code
     return data, category, status
 
@@ -407,10 +433,20 @@ def _version_tuple(text):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def _parse_version_constant(text: str):
+    m = re.search(r'^VERSION = "([0-9.]+)"', text or "", re.M)
+    return m.group(1) if m else None
+
+
 def _fetch_latest_version():
-    """Latest release/tag version string from the fixed repo, or None."""
+    """Latest release/tag version string from the fixed repo, or None.
+
+    Falls back to the VERSION constant on main so the check still works
+    while the repo has no release/tag for the newest version."""
     for path, key in ((UPDATE_REPO_PATH + "/releases/latest", "tag_name"),
-                      (UPDATE_REPO_PATH + "/tags?per_page=1", None)):
+                      (UPDATE_REPO_PATH + "/tags?per_page=1", None),
+                      (UPDATE_REPO_PATH + "/contents/bin/threadclipperx.py",
+                       "content")):
         try:
             status, _h, body = GITHUB_CLIENT.get(
                 path,
@@ -428,17 +464,38 @@ def _fetch_latest_version():
             data = json.loads(body.decode("utf-8", "replace"))
         except Exception:
             return None
+        if key == "content":
+            if isinstance(data, dict) and data.get("content"):
+                try:
+                    text = base64.b64decode(data["content"]).decode(
+                        "utf-8", "replace")
+                except Exception:
+                    return None
+                return _parse_version_constant(text)
+            return None
         if key:
             return data.get(key) if isinstance(data, dict) else None
         if isinstance(data, list) and data and isinstance(data[0], dict):
             return data[0].get("name")
-        return None
+        continue
     return None
 
 
-def note_main_route_failure(now=None, state_path=None, fetch_latest=None):
+def _last_updated_epoch(text=None):
+    try:
+        return time.mktime(time.strptime(text or LAST_UPDATED, "%Y-%m-%d"))
+    except Exception:
+        return None
+
+
+def note_main_route_failure(now=None, state_path=None, fetch_latest=None,
+                            last_updated=None):
     """Record an fx route-side failure; return an update notice or None.
 
+    Eligible once the route has been failing for 14 days, or this copy
+    itself is at least 14 days past its LAST_UPDATED date (so households
+    that only hit the failure late still get told during a busy fix
+    period); the state file still rate-limits checks to weekly.
     Injectable clock/state/fetcher for offline tests.
     """
     now = time.time() if now is None else now
@@ -446,10 +503,12 @@ def note_main_route_failure(now=None, state_path=None, fetch_latest=None):
     state = _load_state(path)
     first = state.get("first_main_route_failure")
     if not isinstance(first, (int, float)):
+        first = now
         state["first_main_route_failure"] = now
         _save_state(path, state)
-        return None
-    if now - first < UPDATE_FIRST_DELAY:
+    updated = _last_updated_epoch(last_updated)
+    stale_copy = updated is not None and now - updated >= UPDATE_FIRST_DELAY
+    if now - first < UPDATE_FIRST_DELAY and not stale_copy:
         return None
     last = state.get("last_update_check")
     if isinstance(last, (int, float)) and now - last < UPDATE_RECHECK_DELAY:
@@ -461,7 +520,8 @@ def note_main_route_failure(now=None, state_path=None, fetch_latest=None):
     if latest_t and latest_t > _version_tuple(VERSION):
         return (
             f"ThreadClipperX {latest} is available (this copy is {VERSION}); "
-            "the main route has been failing for over two weeks. Consult "
+            "the main route is failing and this copy may be out of date. "
+            "Consult "
             "the owner about updating from "
             "https://github.com/meimei-lab/thread-clipper-x — do not "
             "self-update."

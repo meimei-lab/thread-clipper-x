@@ -311,10 +311,60 @@ class UpdateCheckTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "state.json")
             tcx.note_main_route_failure(now=0, state_path=path,
-                                        fetch_latest=lambda: "v1.04.1")
+                                        fetch_latest=lambda: "v1.04.2")
             self.assertIsNone(tcx.note_main_route_failure(
                 now=30 * 86400, state_path=path,
-                fetch_latest=lambda: "v1.04.1"))
+                fetch_latest=lambda: "v1.04.2"))
             tcx.note_main_route_success(state_path=path)
             state = tcx._load_state(path)
             self.assertNotIn("first_main_route_failure", state)
+
+
+class RouteClosureClassificationTest(unittest.TestCase):
+    class _Client:
+        def __init__(self, status, body):
+            self.status, self.body = status, body
+        def get(self, path, headers=None, max_bytes=None):
+            return self.status, {}, self.body
+
+    def test_blanket_403_is_route_side(self):
+        for body in (b'{"error": "Forbidden."}', b"<html>challenge</html>"):
+            _d, cat, _s = tcx._mirror_get(self._Client(403, body), "/2/status/1")
+            self.assertEqual(cat, "route")
+
+    def test_envelope_403_is_post_side(self):
+        body = b'{"code": 403, "message": "This account is protected"}'
+        _d, cat, _s = tcx._mirror_get(self._Client(403, body), "/2/status/1")
+        self.assertEqual(cat, "post")
+
+    def test_404_stays_post_side(self):
+        _d, cat, _s = tcx._mirror_get(self._Client(404, b"<html>"), "/x")
+        self.assertEqual(cat, "post")
+
+    def test_parse_version_constant(self):
+        self.assertEqual(
+            tcx._parse_version_constant('VERSION = "9.08.7"\n'), "9.08.7")
+        self.assertIsNone(tcx._parse_version_constant("nothing"))
+
+
+class LastUpdatedUpdateCheckTest(unittest.TestCase):
+    def test_stale_copy_checks_on_first_failure_then_weekly(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            updated = tcx._last_updated_epoch("2026-12-19")
+            now = updated + 14 * 86400
+            notice = tcx.note_main_route_failure(
+                now=now, state_path=path, fetch_latest=lambda: "v9.99.9",
+                last_updated="2026-12-19")
+            self.assertIn("v9.99.9", notice)
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=now + 86400, state_path=path,
+                fetch_latest=lambda: "v9.99.9", last_updated="2026-12-19"))
+
+    def test_fresh_copy_waits(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            updated = tcx._last_updated_epoch("2026-12-19")
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=updated + 86400, state_path=path,
+                fetch_latest=lambda: "v9.99.9", last_updated="2026-12-19"))
