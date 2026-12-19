@@ -2,11 +2,30 @@
 """ThreadClipperX: fetch an X post/thread and clip media to text records.
 
 Derived from nyanshiba/muse-tan x_thread (MIT), audited and cut down by
-MeiMei, developed with Muse. The engine is plain HTTPS only:
+MeiMei, developed with Muse. The engine is plain HTTPS only, to a fixed
+host list (no auth, no login, no API key):
 
-  - cdn.syndication.twimg.com/tweet-result for post bodies (no auth)
+  - api.fxtwitter.com (FxEmbed mirror, primary route since v1.04.0: the
+    syndication endpoint closed with HTTP 403 on 2026-12-19)
+  - api.vxtwitter.com (VxTwitter mirror, manual/proposal fallback only)
+  - cdn.syndication.twimg.com/tweet-result (manual --route syndication
+    only; never auto-tried)
   - x.com status pages (unauthenticated HTML) only as an ID index and as
-    the source for note-tweet full text. Raw HTML never leaves this script.
+    the source for note-tweet/article full text on the syndication route.
+    Raw HTML never leaves this script.
+  - pbs.twimg.com / video.twimg.com for media bodies and caption tracks
+    (mirror-supplied media URLs are host-validated before fetching)
+  - api.github.com only for the rare update check (see below); no post
+    ID is sent there.
+
+Mirror routes are unofficial third-party dependencies: the post ID and
+the caller's IP address go to the mirror operator, and the route may
+stop without notice. Route switching is manual with a proposal: on a
+route-side failure of the primary route the tool stops and asks the
+agent to consult the owner, unless --allow-route-fallback records the
+household's standing permission. An update check against this tool's
+own GitHub repository fires only after the main route has been failing
+for at least 14 days (then at most weekly); it never self-updates.
 
 Features (same numbering as the original):
   1. Whole tree: walk up via in_reply_to_status_id_str to the root, then
@@ -25,7 +44,8 @@ Usage:
   threadclipperx.py <status-url | post-id> [--json] [--mode thread|post] [--media]
   threadclipperx.py --cleanup /tmp/threadclipperx-... 
 
-Exit codes: 0 ok, 2 bad target, 3 start post unavailable, 4 fetch failed.
+Exit codes: 0 ok, 2 bad target, 3 start post unavailable (post-side),
+4 fetch failed (route-side), 5 route-switch proposal (consult the owner).
 Debug: X_THREAD_DEBUG=1 appends diagnostics to $X_THREAD_LOG
 (default /tmp/x-thread.log) and the rendered digest to $X_THREAD_RENDER
 (default /tmp/x-thread-render.txt).
@@ -229,6 +249,15 @@ SYND_CLIENT = KeepAliveHTTPS(CDN_HOST, SYND_TIMEOUT)
 PAGE_CLIENT = KeepAliveHTTPS("x.com", PAGE_TIMEOUT)
 MEDIA_CLIENT = KeepAliveHTTPS("pbs.twimg.com", 60)
 VIDEO_CLIENT = KeepAliveHTTPS("video.twimg.com", 60)
+FX_CLIENT = KeepAliveHTTPS("api.fxtwitter.com", 20)
+VX_CLIENT = KeepAliveHTTPS("api.vxtwitter.com", 20)
+GITHUB_CLIENT = KeepAliveHTTPS("api.github.com", 10)
+
+ROUTE = "fx"
+ALLOW_ROUTE_FALLBACK = False
+ROUTE_USED = None
+ROUTE_NOTES = []
+UPDATE_NOTICE = None
 
 MEDIA_ENABLED = False
 MEDIA_ACCURACY = 1
@@ -242,7 +271,8 @@ SYND_MAX_BYTES = 2 * 1024 * 1024
 PAGE_MAX_BYTES = 8 * 1024 * 1024
 VIDEO_MAX_BYTES = 20 * 1024 * 1024
 VIDEO_MAX_SECONDS = 600
-VERSION = "1.03.1"
+MIRROR_MAX_BYTES = 4 * 1024 * 1024
+VERSION = "1.04.0"
 
 
 class Syndication:
@@ -281,6 +311,170 @@ class Syndication:
 
 
 SYND = Syndication()
+
+class FetchFailure(Exception):
+    """Start-post fetch failure with post/route category and route name."""
+
+    def __init__(self, category: str, route: str, status=None):
+        super().__init__(category)
+        self.category = category if category in ("post", "route") else "route"
+        self.route = route
+        self.status = status
+
+
+def _mirror_get(client, path: str):
+    """GET JSON from a fixed mirror host. Return (data, category, status).
+
+    category is None on success, "post" for 401/403/404/410, else "route".
+    Same-host redirects only (KeepAliveHTTPS), bounded read.
+    """
+    try:
+        status, _headers, body = client.get(
+            path,
+            headers={"user-agent": "ThreadClipperX/" + VERSION,
+                     "accept": "application/json"},
+            max_bytes=MIRROR_MAX_BYTES,
+        )
+    except Exception:
+        return None, "route", "transport"
+    if status != 200:
+        return None, ("post" if status in (401, 403, 404, 410) else "route"), status
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return None, "route", "parse"
+    if not isinstance(data, dict):
+        return None, "route", "unexpected"
+    return data, None, status
+
+
+def fx_fetch(path: str):
+    data, category, status = _mirror_get(FX_CLIENT, path)
+    if category is None and data.get("code") not in (200, None):
+        code = data.get("code")
+        category = "post" if code in (401, 403, 404, 410) else "route"
+        return None, category, code
+    return data, category, status
+
+
+def vx_fetch(post_id: str):
+    data, category, status = _mirror_get(VX_CLIENT, f"/i/status/{post_id}")
+    if category is None and not str(data.get("tweetID") or "").isdigit():
+        return None, "route", "unexpected"
+    return data, category, status
+
+
+# --- update check ------------------------------------------------------------
+# Fires only when the main (fx) route has been failing route-side for at
+# least 14 days since the first recorded failure, then at most weekly.
+# Target is this tool's own repository only; no post ID is sent. Every
+# failure here is silent and never masks the original error. The tool
+# never updates itself; it asks the agent to consult the owner.
+
+UPDATE_REPO_PATH = "/repos/meimei-lab/thread-clipper-x"
+UPDATE_FIRST_DELAY = 14 * 86400
+UPDATE_RECHECK_DELAY = 7 * 86400
+
+
+def _state_path() -> str:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "threadclipperx", "state.json")
+
+
+def _load_state(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(path: str, state: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _version_tuple(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _fetch_latest_version():
+    """Latest release/tag version string from the fixed repo, or None."""
+    for path, key in ((UPDATE_REPO_PATH + "/releases/latest", "tag_name"),
+                      (UPDATE_REPO_PATH + "/tags?per_page=1", None)):
+        try:
+            status, _h, body = GITHUB_CLIENT.get(
+                path,
+                headers={"user-agent": "ThreadClipperX/" + VERSION,
+                         "accept": "application/vnd.github+json"},
+                max_bytes=512 * 1024,
+            )
+        except Exception:
+            return None
+        if status == 404 and key:
+            continue
+        if status != 200:
+            return None
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            return None
+        if key:
+            return data.get(key) if isinstance(data, dict) else None
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0].get("name")
+        return None
+    return None
+
+
+def note_main_route_failure(now=None, state_path=None, fetch_latest=None):
+    """Record an fx route-side failure; return an update notice or None.
+
+    Injectable clock/state/fetcher for offline tests.
+    """
+    now = time.time() if now is None else now
+    path = state_path or _state_path()
+    state = _load_state(path)
+    first = state.get("first_main_route_failure")
+    if not isinstance(first, (int, float)):
+        state["first_main_route_failure"] = now
+        _save_state(path, state)
+        return None
+    if now - first < UPDATE_FIRST_DELAY:
+        return None
+    last = state.get("last_update_check")
+    if isinstance(last, (int, float)) and now - last < UPDATE_RECHECK_DELAY:
+        return None
+    state["last_update_check"] = now
+    _save_state(path, state)
+    latest = (fetch_latest or _fetch_latest_version)()
+    latest_t = _version_tuple(latest)
+    if latest_t and latest_t > _version_tuple(VERSION):
+        return (
+            f"ThreadClipperX {latest} is available (this copy is {VERSION}); "
+            "the main route has been failing for over two weeks. Consult "
+            "the owner about updating from "
+            "https://github.com/meimei-lab/thread-clipper-x — do not "
+            "self-update."
+        )
+    return None
+
+
+def note_main_route_success(state_path=None) -> None:
+    path = state_path or _state_path()
+    state = _load_state(path)
+    if "first_main_route_failure" in state:
+        state.pop("first_main_route_failure", None)
+        _save_state(path, state)
 
 
 def fetch_page(post_id: str, author: str) -> str:
@@ -428,6 +622,209 @@ def to_tweet(j) -> dict:
         "quotes": quotes,
         "links": links_of(j),
         "media": media_of(j),
+    }
+
+
+def _valid_media_url(url, host):
+    if not isinstance(url, str):
+        return None
+    u = urlparse(url)
+    return url if u.scheme == "https" and u.hostname == host else None
+
+
+def _fx_media(s: dict) -> list:
+    """Media descriptors from an FxEmbed status. Host-validated."""
+    out = []
+    media = (s or {}).get("media") or {}
+    items = media.get("all") if isinstance(media, dict) else None
+    if not isinstance(items, list):
+        items = []
+        if isinstance(media, dict):
+            for key in ("photos", "videos"):
+                if isinstance(media.get(key), list):
+                    items += media[key]
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        kind = m.get("type")
+        if kind == "photo":
+            url = _valid_media_url(m.get("url"), "pbs.twimg.com")
+            if url:
+                out.append({"type": "photo", "url": url,
+                            "width": m.get("width"), "height": m.get("height")})
+        elif kind in ("video", "gif", "animated_gif"):
+            variants, hls_url = [], None
+            for f in m.get("formats") or []:
+                if not isinstance(f, dict):
+                    continue
+                url = _valid_media_url(f.get("url"), "video.twimg.com")
+                if not url:
+                    continue
+                if f.get("container") == "m3u8":
+                    hls_url = url
+                elif f.get("container") == "mp4":
+                    dims = re.search(r"/(\d+)x(\d+)/", urlparse(url).path)
+                    variants.append({
+                        "url": url, "bitrate": f.get("bitrate") or 0,
+                        "width": int(dims.group(1)) if dims else None,
+                        "height": int(dims.group(2)) if dims else None,
+                    })
+            if not variants:
+                url = _valid_media_url(m.get("url"), "video.twimg.com")
+                if url and ".mp4" in urlparse(url).path:
+                    variants.append({"url": url, "bitrate": 0,
+                                     "width": m.get("width"),
+                                     "height": m.get("height")})
+            if variants:
+                duration = m.get("duration")
+                out.append({
+                    "type": "gif" if kind in ("gif", "animated_gif") else "video",
+                    "width": m.get("width"), "height": m.get("height"),
+                    "duration_millis": int(duration * 1000)
+                    if isinstance(duration, (int, float)) else None,
+                    "variants": variants, "hls_url": hls_url,
+                    "poster_url": _valid_media_url(m.get("thumbnail_url"),
+                                                   "pbs.twimg.com"),
+                })
+    return out
+
+
+def _article_fields(article):
+    """(title, preview, body) from a mirror article object, any shape."""
+    if not isinstance(article, dict):
+        return None, None, None
+    title = article.get("title")
+    preview = article.get("preview_text") or article.get("preview")
+    body = None
+    for key in ("plain_text", "body", "content", "text"):
+        v = article.get(key)
+        if isinstance(v, str) and v.strip():
+            body = v
+            break
+    if body is None and isinstance(article.get("blocks"), list):
+        texts = [b.get("text") for b in article["blocks"]
+                 if isinstance(b, dict) and isinstance(b.get("text"), str)
+                 and b["text"].strip()]
+        if texts:
+            body = "\n\n".join(texts)
+    return title, preview, body
+
+
+def _fx_parent(s: dict):
+    v = s.get("replying_to_status")
+    if str(v or "").isdigit():
+        return str(v)
+    rt = s.get("replying_to")
+    if isinstance(rt, dict) and str(rt.get("status") or "").isdigit():
+        return str(rt["status"])
+    return None
+
+
+def fx_to_tweet(s: dict) -> dict:
+    """Map an FxEmbed status object to the internal post dict."""
+    quote = s.get("quote") if isinstance(s.get("quote"), dict) else None
+    quotes = []
+    if quote and str(quote.get("id") or "").isdigit():
+        qt = fx_to_tweet(quote)
+        quotes.append({
+            "id": qt["id"], "author": qt["author"],
+            "favorite_count": qt["favorite_count"], "text": qt["text"],
+            "is_article": qt["is_article"],
+            "article_title": qt["article_title"],
+            "article_preview": qt["article_preview"],
+            "full_text": qt["full_text"],
+            "links": qt["links"], "media": qt["media"],
+            "nested_quotes": qt["quotes"],
+        })
+    title, preview, body = _article_fields(s.get("article"))
+    text = s.get("text") or ""
+    # FxEmbed text is already the full note text (t.co expanded), so a
+    # note post needs no page completion; mark it completed to avoid a
+    # false uncompleted-longform note.
+    full_text = body
+    if full_text is None and s.get("is_note_tweet") and text:
+        full_text = text
+    return {
+        "id": str(s.get("id")),
+        "author": (s.get("author") or {}).get("screen_name") or "?",
+        "created_at": s.get("created_at"),
+        "favorite_count": s.get("likes") if isinstance(s.get("likes"), int) else None,
+        "text": text,
+        "is_note": bool(s.get("is_note_tweet")),
+        "is_article": bool(s.get("article")),
+        "article_title": title,
+        "article_preview": preview,
+        "full_text": full_text,
+        "parent": _fx_parent(s),
+        "quotes": quotes,
+        "links": [],
+        "media": _fx_media(s),
+    }
+
+
+def _vx_media(d: dict) -> list:
+    out = []
+    for m in d.get("media_extended") or []:
+        if not isinstance(m, dict):
+            continue
+        kind = m.get("type")
+        size = m.get("size") or {}
+        if kind == "image":
+            url = _valid_media_url(m.get("url"), "pbs.twimg.com")
+            if url:
+                out.append({"type": "photo", "url": url,
+                            "width": size.get("width"),
+                            "height": size.get("height")})
+        elif kind in ("video", "gif"):
+            url = _valid_media_url(m.get("url"), "video.twimg.com")
+            if url and ".mp4" in urlparse(url).path:
+                out.append({
+                    "type": kind, "width": size.get("width"),
+                    "height": size.get("height"),
+                    "duration_millis": m.get("duration_millis"),
+                    "variants": [{"url": url, "bitrate": 0,
+                                  "width": size.get("width"),
+                                  "height": size.get("height")}],
+                    "hls_url": None,
+                    "poster_url": _valid_media_url(m.get("thumbnail_url"),
+                                                   "pbs.twimg.com"),
+                })
+    return out
+
+
+def vx_to_tweet(d: dict) -> dict:
+    """Map a VxTwitter payload to the internal post dict."""
+    quotes = []
+    qrt = d.get("qrt") if isinstance(d.get("qrt"), dict) else None
+    if qrt and str(qrt.get("tweetID") or "").isdigit():
+        qt = vx_to_tweet(qrt)
+        quotes.append({
+            "id": qt["id"], "author": qt["author"],
+            "favorite_count": qt["favorite_count"], "text": qt["text"],
+            "is_article": qt["is_article"],
+            "article_title": qt["article_title"],
+            "article_preview": qt["article_preview"],
+            "full_text": qt["full_text"],
+            "links": qt["links"], "media": qt["media"],
+            "nested_quotes": qt["quotes"],
+        })
+    title, preview, body = _article_fields(d.get("article"))
+    return {
+        "id": str(d.get("tweetID")),
+        "author": d.get("user_screen_name") or "?",
+        "created_at": d.get("date"),
+        "favorite_count": d.get("likes") if isinstance(d.get("likes"), int) else None,
+        "text": d.get("text") or "",
+        "is_note": False,
+        "is_article": bool(d.get("article")),
+        "article_title": title,
+        "article_preview": preview,
+        "full_text": body,
+        "parent": str(d["replyingToID"])
+        if str(d.get("replyingToID") or "").isdigit() else None,
+        "quotes": quotes,
+        "links": [],
+        "media": _vx_media(d),
     }
 
 
@@ -680,6 +1077,8 @@ class Thread:
         self.start_page_ok = True
         self.uncompleted_longform = 0
         self.media_notes = []
+        self.route = None
+        self.route_notes = []
 
 
 def adopt(t: Thread, post: dict, known: set) -> bool:
@@ -710,7 +1109,7 @@ def probe(t: Thread, ids: list, known: set) -> int:
     return added
 
 
-def build(start_id: str) -> Thread:
+def build_syndication(start_id: str) -> Thread:
     t0 = time.time()
     t = Thread(start_id)
     known = set()
@@ -875,6 +1274,151 @@ def build(start_id: str) -> Thread:
     dlog(f"build total: ms={int((time.time() - t0) * 1000)}")
     return t
 
+
+def _collect_quotes(t: Thread) -> None:
+    post_ids = {p["id"] for p in t.posts + t.ancestors + t.replies}
+    seen = set()
+
+    def walk(quotes, quote_of):
+        for q in quotes or []:
+            nested = q.pop("nested_quotes", []) if isinstance(q, dict) else []
+            if q["id"] not in seen and q["id"] not in post_ids:
+                seen.add(q["id"])
+                t.quoted.append({**q, "quote_of": quote_of})
+            walk(nested, q["id"])
+
+    for p in t.posts + t.ancestors + t.replies:
+        walk(p.get("quotes"), p["id"])
+
+
+def build_fx(start_id: str) -> Thread:
+    t = Thread(start_id)
+    t.route = "fx"
+    data, category, status = fx_fetch(f"/2/thread/{start_id}")
+    if category is not None:
+        raise FetchFailure(category, "fx", status)
+    thread = data.get("thread") or []
+    status_obj = data.get("status") or {}
+    posts, seen = [], set()
+    for s in thread:
+        if isinstance(s, dict) and str(s.get("id") or "").isdigit() \
+                and str(s["id"]) not in seen:
+            seen.add(str(s["id"]))
+            posts.append(fx_to_tweet(s))
+    if status_obj and str(status_obj.get("id") or "") not in seen:
+        posts.append(fx_to_tweet(status_obj))
+        seen.add(str(status_obj.get("id")))
+    if not posts:
+        raise FetchFailure("route", "fx", "empty")
+    posts.sort(key=lambda p: id_cmp_key(p["id"]))
+    start_post = next((p for p in posts if p["id"] == start_id), posts[-1])
+    root_author = start_post["author"]
+    first_own = next((p for p in posts if p["author"] == root_author), posts[0])
+    t.ancestors = [p for p in posts if p["author"] != root_author
+                   and id_cmp_key(p["id"]) < id_cmp_key(first_own["id"])]
+    t.posts = [p for p in posts if p["author"] == root_author]
+    if not t.posts:
+        t.posts, t.ancestors = posts, []
+    known = {p["id"] for p in t.posts + t.ancestors}
+    # Replies by others (author replies to readers stay in replies).
+    conv, conv_category, _cs = fx_fetch(
+        f"/2/conversation/{start_id}?ranking_mode=recency")
+    if conv_category is not None:
+        t.route_notes.append(
+            "replies could not be fetched via the FxEmbed mirror, so the "
+            "reply list may be missing; the thread body is complete as "
+            "far as the mirror returned it.")
+    else:
+        for s in (conv.get("replies") or [])[:100]:
+            if not isinstance(s, dict) or not str(s.get("id") or "").isdigit():
+                continue
+            if str(s["id"]) in known:
+                continue
+            known.add(str(s["id"]))
+            t.replies.append(fx_to_tweet(s))
+        t.replies.sort(key=lambda p: id_cmp_key(p["id"]))
+    for p in t.posts:
+        if p["is_article"] and not p["full_text"]:
+            t.uncompleted_longform += 1
+    t.route_notes.append(
+        "fetched via the FxEmbed mirror (api.fxtwitter.com), an unofficial "
+        "third-party route; the post ID and this machine's IP address were "
+        "sent to the mirror operator.")
+    _collect_quotes(t)
+    return t
+
+
+def build_vx(start_id: str) -> Thread:
+    t = Thread(start_id)
+    t.route = "vx"
+    chain, seen, cur = [], set(), start_id
+    while cur and cur not in seen and len(chain) < 500:
+        seen.add(cur)
+        data, category, status = vx_fetch(cur)
+        if category is not None:
+            if cur == start_id:
+                raise FetchFailure(category, "vx", status)
+            t.route_notes.append(
+                "a parent post could not be fetched via VxTwitter, so the "
+                "start path may be incomplete.")
+            break
+        post = vx_to_tweet(data)
+        chain.append(post)
+        cur = post["parent"]
+    if not chain:
+        raise FetchFailure("route", "vx", "empty")
+    chain.sort(key=lambda p: id_cmp_key(p["id"]))
+    start_post = next((p for p in chain if p["id"] == start_id), chain[-1])
+    root_author = start_post["author"]
+    first_own = next((p for p in chain if p["author"] == root_author), chain[0])
+    t.ancestors = [p for p in chain if p["author"] != root_author
+                   and id_cmp_key(p["id"]) < id_cmp_key(first_own["id"])]
+    t.posts = [p for p in chain if p["author"] == root_author] or chain
+    if t.posts is chain:
+        t.ancestors = []
+    for p in t.posts:
+        if p["is_article"] and not p["full_text"]:
+            t.uncompleted_longform += 1
+    t.route_notes.append(
+        "fetched via the VxTwitter mirror (api.vxtwitter.com), an "
+        "unofficial third-party route; the post ID and this machine's IP "
+        "address were sent to the mirror operator. This route is "
+        "degraded: no thread down-walk or reply list, and counts may be "
+        "stale from cache.")
+    _collect_quotes(t)
+    return t
+
+
+def fetch_single(route: str, start_id: str) -> dict:
+    """Single-post fetch for --mode post on the selected route."""
+    if route == "fx":
+        data, category, status = fx_fetch(f"/2/status/{start_id}")
+        if category is not None:
+            raise FetchFailure(category, "fx", status)
+        s = data.get("status") or {}
+        if not str(s.get("id") or "").isdigit():
+            raise FetchFailure("route", "fx", "unexpected")
+        return fx_to_tweet(s)
+    if route == "vx":
+        data, category, status = vx_fetch(start_id)
+        if category is not None:
+            raise FetchFailure(category, "vx", status)
+        return vx_to_tweet(data)
+    j = SYND.fetch(start_id)
+    if not j or "__status" in j:
+        raise FetchFailure((j or {}).get("reason_category") or "post",
+                           "syndication", (j or {}).get("__status"))
+    return to_tweet(j)
+
+
+def build(start_id: str) -> Thread:
+    if ROUTE == "fx":
+        return build_fx(start_id)
+    if ROUTE == "vx":
+        return build_vx(start_id)
+    t = build_syndication(start_id)
+    t.route = "syndication"
+    return t
 
 # --- temporary media clipping (opt-in, --media) -----------------------------
 # Photos and video contact sheets live only in a private /tmp session.
@@ -1465,6 +2009,10 @@ def render(t: Thread) -> str:
             lines.append(f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent']}")
             lines.append(f"  {post_text(p).replace(chr(10), ' ')}")
     notes = []
+    notes += getattr(t, "route_notes", [])
+    notes += ROUTE_NOTES
+    if UPDATE_NOTICE:
+        notes.append(UPDATE_NOTICE)
     if not t.start_page_ok:
         notes.append(
             "the start post's page could not be fetched, so the continuation, "
@@ -1473,12 +2021,12 @@ def render(t: Thread) -> str:
         )
     if t.uncompleted_longform:
         notes.append(
-            f"{t.uncompleted_longform} long-form post(s) could not be completed "
-            "from their pages, so their text may be truncated."
+            f"{t.uncompleted_longform} long-form post(s) could not be completed, "
+            "so their text may be truncated."
         )
     if t.replies:
         notes.append(
-            "the reply list shows only what the public page exposes without a "
+            "the reply list shows only what the route exposes without a "
             "login, so its count is a floor, not a total."
         )
     notes += t.media_notes
@@ -1547,16 +2095,25 @@ def to_json(t: Thread) -> dict:
             "uncompleted_longform": t.uncompleted_longform,
             "media_session": MEDIA_SESSION_DIR,
             "media_cleanup_required": bool(MEDIA_SESSION_DIR),
+            "route": getattr(t, "route", None),
+            "route_notes": getattr(t, "route_notes", []) + ROUTE_NOTES,
+            "update_notice": UPDATE_NOTICE,
         },
     }
 
 
 def main(argv=None) -> int:
     global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR, ASR_COMMAND
+    global ROUTE, ALLOW_ROUTE_FALLBACK, ROUTE_USED, ROUTE_NOTES, UPDATE_NOTICE
     MEDIA_ENABLED = False
     MEDIA_ACCURACY = 1
     MEDIA_SESSION_DIR = None
     ASR_COMMAND = None
+    ROUTE = "fx"
+    ALLOW_ROUTE_FALLBACK = False
+    ROUTE_USED = None
+    ROUTE_NOTES = []
+    UPDATE_NOTICE = None
     old_handlers = {}
     def _terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -1586,7 +2143,7 @@ def _main_impl(argv=None) -> int:
         "--mode",
         choices=["thread", "post"],
         default="thread",
-        help="thread builds the whole author thread (default). post reads only the one post via syndication, with no page fetch.",
+        help="thread builds the whole author thread (default). post reads only the one post on the selected route.",
     )
     ap.add_argument(
         "--media",
@@ -1599,16 +2156,31 @@ def _main_impl(argv=None) -> int:
                     help="optional local speech-recognition command for videos without a caption track; "
                          "receives a temporary WAV path as its last argument (or via {audio}) and prints the transcript. "
                          "No model is bundled.")
+    ap.add_argument("--route", choices=["fx", "vx", "syndication"], default="fx",
+                    help="fetch route: fx = FxEmbed mirror (default), vx = VxTwitter mirror "
+                         "(degraded), syndication = legacy embed endpoint (manual only, "
+                         "currently returns 403). Mirror routes send the post ID and this "
+                         "machine's IP address to the mirror operator.")
+    ap.add_argument("--allow-route-fallback", action="store_true",
+                    help="household standing permission: on a route-side failure of the "
+                         "fx route, retry via vx automatically and disclose it. Without "
+                         "this flag the tool stops with a route-switch proposal (exit 5).")
     ap.add_argument("--cleanup", metavar="SESSION_DIR",
                     help="delete a ThreadClipperX temporary media session and verify removal")
     ap.add_argument("--version", action="version", version=f"ThreadClipperX {VERSION}")
     args = ap.parse_args(argv)
 
     global MEDIA_ENABLED, MEDIA_ACCURACY, MEDIA_SESSION_DIR, ASR_COMMAND
+    global ROUTE, ALLOW_ROUTE_FALLBACK, ROUTE_USED, ROUTE_NOTES, UPDATE_NOTICE
     MEDIA_ENABLED = False
     MEDIA_ACCURACY = 1
     MEDIA_SESSION_DIR = None
     ASR_COMMAND = args.asr_command
+    ROUTE = args.route
+    ALLOW_ROUTE_FALLBACK = args.allow_route_fallback
+    ROUTE_USED = None
+    ROUTE_NOTES = []
+    UPDATE_NOTICE = None
     gc_old_sessions()
     if args.cleanup:
         try:
@@ -1630,16 +2202,93 @@ def _main_impl(argv=None) -> int:
         return 2
     _author_hint, start_id = target
 
-    if args.mode == "post":
-        j = SYND.fetch(start_id)
-        if not j or "__status" in j:
-            category = (j or {}).get("reason_category") or "post"
-            print(f"error: post {start_id} unavailable via syndication reason_category={category}", file=sys.stderr)
+    def attempt(route):
+        global ROUTE
+        ROUTE = route
+        if args.mode == "post":
+            return fetch_single(route, start_id)
+        return build(start_id)
+
+    def rerun_command():
+        parts = ["threadclipperx.py", "--route", "vx"]
+        if args.mode != "thread":
+            parts += ["--mode", args.mode]
+        if args.json:
+            parts.append("--json")
+        if args.media:
+            parts.append("--media")
+            if args.media_accuracy != 1:
+                parts += ["--media-accuracy", str(args.media_accuracy)]
+        if args.asr_command:
+            parts += ["--asr-command", shlex.quote(args.asr_command)]
+        parts.append(shlex.quote(args.target))
+        return " ".join(parts)
+
+    try:
+        result = attempt(ROUTE)
+        ROUTE_USED = ROUTE
+        if ROUTE == "fx":
+            note_main_route_success()
+    except (FetchFailure, LookupError) as e:
+        if isinstance(e, FetchFailure):
+            category, failed_route, status = e.category, e.route, e.status
+        else:
+            category = str(e) if str(e) in ("post", "route") else "post"
+            failed_route, status = ROUTE, None
+        if failed_route == "fx" and category == "route":
+            UPDATE_NOTICE = note_main_route_failure()
+            if ALLOW_ROUTE_FALLBACK:
+                ROUTE_NOTES.append(
+                    "the FxEmbed route failed route-side, so this was "
+                    "fetched via the VxTwitter fallback under the "
+                    "household's standing --allow-route-fallback permission.")
+                try:
+                    result = attempt("vx")
+                    ROUTE_USED = "vx"
+                except (FetchFailure, LookupError) as e2:
+                    cat2 = e2.category if isinstance(e2, FetchFailure) else "route"
+                    print(f"error: start post {start_id} unavailable via vx "
+                          f"fallback reason_category={cat2}", file=sys.stderr)
+                    if UPDATE_NOTICE:
+                        print(f"[threadclipperx] {UPDATE_NOTICE}", file=sys.stderr)
+                    return 4 if cat2 == "route" else 3
+            else:
+                print(f"error: start post {start_id} unavailable via fx "
+                      f"reason_category=route status={status}", file=sys.stderr)
+                print("[threadclipperx] route-switch proposal: the FxEmbed "
+                      "mirror failed route-side. Consult the owner about "
+                      "switching to the VxTwitter mirror (the post ID and "
+                      "this machine's IP address would go to that operator; "
+                      "the result is degraded: no thread down-walk or reply "
+                      "list, counts may be stale). If the owner agrees, "
+                      f"re-run: {rerun_command()}", file=sys.stderr)
+                if UPDATE_NOTICE:
+                    print(f"[threadclipperx] {UPDATE_NOTICE}", file=sys.stderr)
+                return 5
+        else:
+            print(f"error: start post {start_id} unavailable via "
+                  f"{failed_route} reason_category={category}", file=sys.stderr)
             return 4 if category == "route" else 3
-        p = to_tweet(j)
+
+    if args.mode == "post":
+        p = result
         media_notes = []
         if MEDIA_ENABLED:
             media_notes = fetch_media([p])
+        route_notes = list(ROUTE_NOTES)
+        if ROUTE_USED == "fx":
+            route_notes.append(
+                "fetched via the FxEmbed mirror (api.fxtwitter.com), an "
+                "unofficial third-party route; the post ID and this "
+                "machine's IP address were sent to the mirror operator.")
+        elif ROUTE_USED == "vx":
+            route_notes.append(
+                "fetched via the VxTwitter mirror (api.vxtwitter.com), an "
+                "unofficial third-party route; the post ID and this "
+                "machine's IP address were sent to the mirror operator. "
+                "Counts may be stale from cache.")
+        if UPDATE_NOTICE:
+            route_notes.append(UPDATE_NOTICE)
         if args.json:
             pd = {
                 "id": p["id"], "author": p["author"], "created_at": p["created_at"],
@@ -1652,27 +2301,22 @@ def _main_impl(argv=None) -> int:
                 pd["favorite_count"] = p["favorite_count"]
             if p.get("media_files"):
                 pd["media"] = p["media_files"]
-            print(json.dumps({"posts": [pd], "diagnostics": {"media_session": MEDIA_SESSION_DIR, "media_cleanup_required": bool(MEDIA_SESSION_DIR), "media_notes": media_notes}}, ensure_ascii=False, indent=2))
+            print(json.dumps({"posts": [pd], "diagnostics": {"media_session": MEDIA_SESSION_DIR, "media_cleanup_required": bool(MEDIA_SESSION_DIR), "media_notes": media_notes, "route": ROUTE_USED, "route_notes": route_notes, "update_notice": UPDATE_NOTICE}}, ensure_ascii=False, indent=2))
         else:
             print(f"[x-thread] @{p['author']} / 1 post / start={start_id}")
             print(f"\n1. {p['id']} · {p.get('created_at') or '?'}{_fav_suffix(p)}")
             print(post_text(p))
             for f in p.get("media_files") or []:
                 print(_media_line(f))
-            if p["is_note"] or p["is_article"]:
+            if (p["is_note"] or p["is_article"]) and not p.get("full_text"):
                 print("\n[x-thread] long-form post: text may be truncated in post mode. Use --mode thread for the full text.")
-            if media_notes:
+            if media_notes or route_notes:
                 print("\n[x-thread] notes:")
-                for n in media_notes:
+                for n in route_notes + media_notes:
                     print(f"- {n}")
         return 0
 
-    try:
-        t = build(start_id)
-    except LookupError as e:
-        category = str(e) if str(e) in ("post", "route") else "post"
-        print(f"error: start post {start_id} unavailable via syndication reason_category={category}", file=sys.stderr)
-        return 4 if category == "route" else 3
+    t = result
 
     if MEDIA_ENABLED:
         t.media_notes = fetch_media(list(t.posts) + list(t.ancestors) + list(t.quoted))

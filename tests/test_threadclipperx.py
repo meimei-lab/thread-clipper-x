@@ -151,3 +151,136 @@ class AsrHookTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class MirrorMappingTest(unittest.TestCase):
+    def test_fx_mapping_media_host_validation_and_parent(self):
+        s = {"id": "2000000000000000002", "text": "hello", "likes": 5,
+             "created_at": "Fri Dec 18 13:28:59 +0000 2026",
+             "author": {"screen_name": "someone"},
+             "replying_to": {"screen_name": "someone",
+                             "status": "2000000000000000001"},
+             "is_note_tweet": True,
+             "media": {"all": [
+                 {"type": "photo", "url": "https://example.com/x.jpg",
+                  "width": 10, "height": 10},
+                 {"type": "video", "duration": 12, "width": 1280,
+                  "height": 720,
+                  "thumbnail_url": "https://pbs.twimg.com/t.jpg",
+                  "formats": [
+                      {"container": "m3u8",
+                       "url": "https://video.twimg.com/pl/m.m3u8"},
+                      {"container": "mp4", "bitrate": 1000,
+                       "url": "https://video.twimg.com/vid/1280x720/a.mp4"},
+                      {"container": "mp4", "bitrate": 2000,
+                       "url": "https://example.com/vid/1280x720/a.mp4"}]}]}}
+        p = tcx.fx_to_tweet(s)
+        self.assertEqual(p["parent"], "2000000000000000001")
+        self.assertEqual(p["full_text"], "hello")
+        self.assertEqual(len(p["media"]), 1)
+        self.assertEqual(p["media"][0]["duration_millis"], 12000)
+        self.assertTrue(p["media"][0]["hls_url"].endswith("m.m3u8"))
+        self.assertEqual(len(p["media"][0]["variants"]), 1)
+
+    def test_vx_mapping_degraded_fields(self):
+        d = {"tweetID": "2000000000000000003", "text": "hi",
+             "user_screen_name": "someone", "likes": 1,
+             "date": "Fri Dec 18 13:28:59 +0000 2026",
+             "replyingToID": "2000000000000000001",
+             "media_extended": [
+                 {"type": "image", "url": "https://example.com/x.jpg",
+                  "size": {"width": 1, "height": 1}},
+                 {"type": "video",
+                  "url": "https://video.twimg.com/vid/a.mp4",
+                  "duration_millis": 3000,
+                  "size": {"width": 640, "height": 360}}]}
+        p = tcx.vx_to_tweet(d)
+        self.assertEqual(p["parent"], "2000000000000000001")
+        self.assertEqual(len(p["media"]), 1)
+        self.assertEqual(p["media"][0]["type"], "video")
+
+
+class RouteProposalTest(unittest.TestCase):
+    def _run_main(self, argv):
+        import contextlib, io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tcx.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_fx_route_failure_proposes_vx_exit5(self):
+        orig_fx, orig_note = tcx.fx_fetch, tcx.note_main_route_failure
+        tcx.fx_fetch = lambda path: (None, "route", 503)
+        tcx.note_main_route_failure = lambda *a, **k: None
+        try:
+            code, _out, err = self._run_main(
+                ["https://x.com/someone/status/2000000000000000001"])
+        finally:
+            tcx.fx_fetch, tcx.note_main_route_failure = orig_fx, orig_note
+        self.assertEqual(code, 5)
+        self.assertIn("route-switch proposal", err)
+        self.assertIn("--route vx", err)
+        self.assertIn("Consult the owner", err)
+
+    def test_allow_fallback_retries_vx_and_discloses(self):
+        orig_fx, orig_vx = tcx.fx_fetch, tcx.vx_fetch
+        orig_note = tcx.note_main_route_failure
+        tcx.fx_fetch = lambda path: (None, "route", 503)
+        tcx.note_main_route_failure = lambda *a, **k: None
+        tcx.vx_fetch = lambda pid: ({
+            "tweetID": pid, "text": "via vx", "user_screen_name": "someone",
+            "likes": 1, "date": "Fri Dec 18 13:28:59 +0000 2026",
+            "replyingToID": None, "media_extended": []}, None, 200)
+        try:
+            code, out, _err = self._run_main(
+                ["--allow-route-fallback",
+                 "https://x.com/someone/status/2000000000000000001"])
+        finally:
+            tcx.fx_fetch, tcx.vx_fetch = orig_fx, orig_vx
+            tcx.note_main_route_failure = orig_note
+        self.assertEqual(code, 0)
+        self.assertIn("via vx", out)
+        self.assertIn("VxTwitter fallback", out)
+
+    def test_post_side_failure_no_proposal(self):
+        orig_fx = tcx.fx_fetch
+        tcx.fx_fetch = lambda path: (None, "post", 404)
+        try:
+            code, _out, err = self._run_main(
+                ["https://x.com/someone/status/2000000000000000001"])
+        finally:
+            tcx.fx_fetch = orig_fx
+        self.assertEqual(code, 3)
+        self.assertNotIn("proposal", err)
+
+
+class UpdateCheckTest(unittest.TestCase):
+    def test_timing_14d_then_weekly(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            day = 86400
+            fetch = lambda: "v9.99.9"
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=0, state_path=path, fetch_latest=fetch))
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=13 * day, state_path=path, fetch_latest=fetch))
+            notice = tcx.note_main_route_failure(
+                now=14 * day, state_path=path, fetch_latest=fetch)
+            self.assertIn("v9.99.9", notice)
+            self.assertIn("Consult", notice)
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=20 * day, state_path=path, fetch_latest=fetch))
+            self.assertIsNotNone(tcx.note_main_route_failure(
+                now=21 * day, state_path=path, fetch_latest=fetch))
+
+    def test_no_newer_version_silent_and_success_resets(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            tcx.note_main_route_failure(now=0, state_path=path,
+                                        fetch_latest=lambda: "v1.04.0")
+            self.assertIsNone(tcx.note_main_route_failure(
+                now=30 * 86400, state_path=path,
+                fetch_latest=lambda: "v1.04.0"))
+            tcx.note_main_route_success(state_path=path)
+            state = tcx._load_state(path)
+            self.assertNotIn("first_main_route_failure", state)

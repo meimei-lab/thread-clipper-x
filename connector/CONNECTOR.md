@@ -12,13 +12,14 @@
 
 - There is nothing to connect. The endpoints are public and the connector descriptor sets `require_auth` to false.
 
-- The syndication endpoint is unofficial and undocumented. X can change or retire it without notice, so treat a sudden failure as an upstream change before suspecting local setup.
+- Route history: the syndication endpoint (`cdn.syndication.twimg.com/tweet-result`) closed with HTTP 403 for all posts on 2026-12-19. Since v1.04.0 the primary route is the FxEmbed mirror (`api.fxtwitter.com`), with VxTwitter (`api.vxtwitter.com`) as a degraded fallback and syndication kept manual-only (`--route syndication`, never auto-tried). Mirrors are unofficial third-party dependencies: the post ID and the caller's IP address go to the mirror operator, and a route may stop without notice. Versions <= 1.03.1 no longer work; update by re-fetching from GitHub.
+- Fixed host list: `api.fxtwitter.com`, `api.vxtwitter.com`, `cdn.syndication.twimg.com` (manual only), `x.com` (page), `pbs.twimg.com`, `video.twimg.com`, and `api.github.com` only for the rare update check (this tool's own repository; no post ID sent). Mirror-supplied media URLs are host-validated to `pbs.twimg.com` / `video.twimg.com` before fetching.
 
 ## Credentials
 
 - This connector uses no credential. Do not ask the user for an X login, cookie or API key for it.
 
-- Requests carry only a desktop browser user agent string. Nothing about the user is sent.
+- Requests carry a `ThreadClipperX/<version>` user agent to mirrors/GitHub and a desktop browser user agent to X hosts. No account information is sent; on mirror routes the post ID and the machine's IP address reach the mirror operator (disclosed in output notes).
 
 ## Fetch a post or thread
 
@@ -40,7 +41,9 @@ python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "htt
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>" --json
 ```
 
-- Add `--mode post` for a single post only. It makes one syndication request, never fetches the page, and warns when the post is long form because the text may be truncated in this mode.
+- Add `--mode post` for a single post only, on the selected route.
+- Route selection: `--route fx|vx|syndication` (default fx). Route switching is manual with a proposal: on a route-side failure of the fx route, the helper stops with exit code 5 and prints a proposal to consult the owner and re-run with `--route vx` (exact command included), unless `--allow-route-fallback` records the household's standing permission, in which case it retries via vx and discloses that in the notes/diagnostics. Post-side failures (404 etc.) never trigger a proposal. The vx route is degraded: no thread down-walk or reply list, counts may be stale from cache; degradation is disclosed in the output notes.
+- Update check: only on route-side failure of the main (fx) route, and only once it has been failing for at least 14 days since the first recorded failure (small state file under the cache dir), then at most weekly. It queries this tool's own GitHub repository (releases/latest, falling back to tags), sends no post ID, and if a newer version exists prints a notice to consult the owner about updating. It never self-updates, and its own failures are silent.
 
 ```text
 python3 ~/workspace/custom-connectors/custom.x_thread/bin/threadclipperx.py "https://x.com/<user>/status/<id>" --mode post
@@ -58,15 +61,13 @@ Cleanup only accepts a marked ThreadClipperX session directly under the system t
 
 ## What the build does
 
-- The walk goes up first, following reply parents in the syndication payload until the root, so starting from any post in a thread returns the whole thread.
-
-- The walk then goes down. Candidate IDs are read from the newest post's page and each candidate is verified through syndication, so only the author's own self-reply chain joins the body and other people's replies land in the replies section.
-
-- Note tweets get their full text back from the page HTML, with t.co links expanded from the page's embedded entity data.
+- On the fx route, the author's self-reply chain comes from `/2/thread/{id}` (works from a mid-thread start), replies by others from `/2/conversation/{id}?ranking_mode=recency`, and single posts from `/2/status/{id}`. Note-tweet text arrives already full-length with t.co expanded, so no page completion runs. Quotes arrive nested and are followed recursively.
+- On the vx route, only single posts are fetched; parents are walked up one by one. There is no down-walk and no reply list.
+- On the manual syndication route, the original walk applies: up via reply parents, then down via candidate IDs from the newest post's page, each verified through syndication. Note tweets get their full text back from the page HTML, with t.co links expanded from the page's embedded entity data. (The page HTML is currently shell-only without login, so page-dependent parts usually no-op.)
 
 - Article posts get their full body rebuilt from the page's embedded content blocks, in order, with headings kept. A code block in the article, such as a copy-and-paste prompt, is spliced in at the last embedded-media position when there is exactly one, and appended at the end when there are several. This article handling is an addition of this port and was not in the original plugin.
 
-- Quoted posts are re-fetched through syndication and followed until no new quote appears.
+- Quoted posts are followed until no new quote appears (nested on mirror routes; re-fetched on the syndication route).
 
 - Set `X_THREAD_DEBUG=1` to append diagnostics to `/tmp/x-thread.log` and the rendered digest to `/tmp/x-thread-render.txt`. The paths can be changed with `X_THREAD_LOG` and `X_THREAD_RENDER`.
 
@@ -74,11 +75,11 @@ Cleanup only accepts a marked ThreadClipperX session directly under the system t
 
 - Exit code 2 means the target was not a status URL or post ID. Fix the input instead of retrying.
 
-- Exit code 3 means a post-side failure (deleted, protected, age-gated, empty, or tombstone). Exit code 4 means a route-side failure (transport, timeout, HTTP 429/5xx, or unexpected payload). stderr carries `reason_category=post|route`. Report `Could not fetch this post: <reason>.` with that category and stop (local rule, 2026-12-03): no browser fallback for X, no retry loop.
+- Exit code 3 means a post-side failure (deleted, protected, age-gated, empty, or tombstone). Exit code 4 means a route-side failure (transport, timeout, HTTP 429/5xx, or unexpected payload). Exit code 5 means a route-switch proposal: the fx route failed route-side and no standing fallback permission was given; relay the proposal to the owner and re-run only with their agreement. stderr carries `reason_category=post|route`. Report `Could not fetch this post: <reason>.` with that category and stop (local rule, 2026-12-03): no browser fallback for X, no retry loop.
 
-- An empty or short page result only disables the page-dependent parts. The thread body from syndication is still returned, so a digest with no down-chain and no note completion usually means the page fetch failed, not that the thread has no continuation. The digest flags this itself: a degraded build ends with `[x-thread] notes:` lines naming what may be missing, and `--json` carries the same signals as `diagnostics.start_page_ok` and `diagnostics.uncompleted_longform`.
+- A degraded build flags itself: the digest ends with `[x-thread] notes:` lines naming the route used, any fallback/degradation, and what may be missing; `--json` carries the same signals as `diagnostics.route`, `diagnostics.route_notes`, `diagnostics.update_notice`, `diagnostics.start_page_ok` and `diagnostics.uncompleted_longform`.
 
-- Keep request volume modest. Syndication calls run one at a time in order, and a single thread build is the intended unit of work. Do not bulk crawl timelines or poll with this helper.
+- Keep request volume modest. Calls run one at a time in order, and a single thread build is the intended unit of work. Do not bulk crawl timelines or poll with this helper. Never auto-try the syndication route; it returned 403 and must not be hammered.
 
 ## Direct-network mode — removed
 
@@ -86,7 +87,7 @@ ThreadClipperX has no direct-network mode and no dormant direct-network branches
 
 ## Limits
 
-- Replies are limited to what the public conversation page exposes without a login. Some replies stay hidden and the count in the digest is a floor, not a total.
+- Replies are limited to what the route exposes without a login. Some replies stay hidden and the count in the digest is a floor, not a total.
 
 - The down walk stops after 12 hops and the up walk after 500 posts, matching the original.
 
@@ -94,4 +95,4 @@ ThreadClipperX has no direct-network mode and no dormant direct-network branches
 
 - Media clipping is opt-in (`--media`), temporary, and must end with verified `--cleanup`. Videos/GIFs become contact sheets; MP4s and frames are deleted by the helper. Caption tracks, when present in the HLS playlist on video.twimg.com, are returned as timestamped text (auto-generated tracks are labelled as such and may contain errors); otherwise speech is reported untranscribed unless burned-in subtitles can be read. Caption files are never saved.
 
-- Verification status: single post reads, article/note completion, reply separation, starting from a reply, JSON output, mirror URLs, media clipping with verified cleanup, and HLS caption extraction were run live against real posts (post IDs withheld here; the author's own posts are used for re-verification). Offline tests in `tests/` cover caption track choice, VTT parsing, host guards, and cleanup boundaries.
+- Verification status: v1.04.0 mirror routes were run live on 2026-12-19 (thread, mid-thread start, long note, video media with verified cleanup, 404 post-side, vx degraded read). Earlier syndication-era verification covered article/note completion, reply separation, JSON output, mirror URLs, and HLS caption extraction. Offline tests in `tests/` cover caption track choice, VTT parsing, host guards, cleanup boundaries, mirror payload mapping, route proposal/fallback, and update-check timing.
